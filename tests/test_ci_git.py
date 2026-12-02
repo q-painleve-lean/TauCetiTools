@@ -62,6 +62,17 @@ class CiGitTests(unittest.TestCase):
         self.git("reset", "--hard", self.base)
         self.assertEqual(result["base_sha"], self.tip)
 
+    def test_a_forty_character_branch_ref_is_a_branch_not_a_sha(self):
+        # Downstream: `refs/heads/codex/toric-character-rulings` is exactly 40 characters long.
+        branch = "codex/toric-character-rulings"
+        self.assertEqual(len("refs/heads/" + branch), 40)
+        self.git("branch", branch, self.tip)
+        self.assertEqual(self.resolve(base_ref=branch),
+                         dict(base_sha=self.tip, mergebase=self.base, staging_sha=""))
+        # A caller-supplied base SHA is still checked as one.
+        with self.assertRaises(ValueError):
+            self.resolve(base_ref="0" * 40, store=self.root / "zero-base")
+
     def test_lint_metadata_uses_the_exact_local_graph(self):
         result = ci_git.lint_metadata(self.repo, self.tip, self.head)
         self.assertEqual(result, {"merge_base_commit": {"sha": self.base},

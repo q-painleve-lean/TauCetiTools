@@ -175,7 +175,9 @@ def resolve(repository, head_repository, head, base_ref, store, *, staging_ref=N
     with tempfile.TemporaryDirectory(prefix="ci-git-home-") as home:
         git = Git(store, home, token=token, token_origin=forge, follow_redirects=forge is None)
         base_source = base_ref if re.fullmatch(r"[0-9a-f]{40}", base_ref) else git.branch(base_ref)
-        if len(base_source) == 40:
+        # Only a caller-supplied base is a SHA. A resolved branch is a full ref, and one can be
+        # exactly 40 characters (`refs/heads/codex/toric-character-rulings`).
+        if base_source == base_ref:
             sha(base_source)
         head_source = git.branch(staging_ref) if staging_ref is not None else head
         if staging_ref is not None and upstream.lower() != candidate.lower():
