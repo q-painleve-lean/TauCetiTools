@@ -95,13 +95,20 @@ def diff_guards(root, selected):
 
     The same shared function as PR CI, queue admission and the staging member policy,
     measured from the same merge base as the rest of the local scope (`--base` overrides it).
+    `TAUCETI_LARGE_REFACTOR=1` is the worker's verdict that the round's PR carries an
+    admin-approved `large-refactor` label (`ci_git.large_refactor_approved`); like PR CI, it
+    lifts the line and file caps and never the new-file cap.
     """
     head = working_tree_commit(root)
+    large_refactor = os.environ.get("TAUCETI_LARGE_REFACTOR") == "1"
     with ci_git.repository_reader(root) as reader:
-        result = ci_git.pr_guards(reader, selected["merge_base"], head, lean_root=LEAN_ROOT)
+        result = ci_git.pr_guards(
+            reader, selected["merge_base"], head, lean_root=LEAN_ROOT, large_refactor=large_refactor
+        )
     print(
         f"diff size: +{result['additions']} / -{result['deletions']} across {result['files']} files"
-        f" against {selected['merge_base']}",
+        f" against {selected['merge_base']}"
+        + (" (approved large refactor: line and file caps lifted)" if large_refactor else ""),
         flush=True,
     )
     if result["violations"]:

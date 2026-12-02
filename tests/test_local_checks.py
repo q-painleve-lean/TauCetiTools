@@ -103,6 +103,21 @@ class LocalChecks(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
         self.assertEqual(self.git("diff", "--cached", "--name-only"), "lean-toolchain")
 
+    def test_an_approved_large_refactor_lifts_the_line_caps_but_not_the_new_file_cap(self):
+        selected = checks.scope(self.root, self.base, "ordinary")
+        (self.root / "TauCeti/A.lean").write_text("module\n" + "".join(f"-- {i}\n" for i in range(3001)))
+        with patch.object(checks, "run"), contextlib.redirect_stdout(io.StringIO()) as out:
+            with patch.dict(os.environ, {"TAUCETI_LARGE_REFACTOR": "1"}):
+                checks.sources(self.root, selected)
+            self.assertIn("approved large refactor", out.getvalue())
+            with patch.dict(os.environ, {"TAUCETI_LARGE_REFACTOR": "0"}):
+                with self.assertRaisesRegex(checks.Violation, "too large to review"):
+                    checks.sources(self.root, selected)
+            (self.root / "TauCeti/New.lean").write_text("module\n" + "".join(f"-- {i}\n" for i in range(1300)))
+            with patch.dict(os.environ, {"TAUCETI_LARGE_REFACTOR": "1"}):
+                with self.assertRaisesRegex(checks.Violation, "1250 lines"):
+                    checks.sources(self.root, selected)
+
     def test_base_override_measures_from_the_given_revision(self):
         (self.root / "TauCeti/B.lean").write_text("".join(f"-- {i}\n" for i in range(1500)))
         self.git("add", ".")
