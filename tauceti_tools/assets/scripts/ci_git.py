@@ -399,10 +399,11 @@ def large_refactor_approved(read, repo, number, labels, committed_at):
 
     `read(path)` returns parsed JSON for a GitHub REST GET; `labels` are the PR's current label
     names; `committed_at` is the head commit's committer time (Unix seconds, from local objects).
-    It holds when the label is present, its latest `labeled` event is by a user who is a
-    repository admin now, that event is later than the head's committer time and no force push
-    followed it. So removing the label ends the exemption, and a push after labelling ends it
-    too unless the pushed commit claims an older committer time. Unreadable evidence raises.
+    It holds when the label is present and its latest `labeled` event is by a user who is a
+    repository admin now. The approval covers the PR, not one head: later pushes, force pushes
+    included, stay exempt while the label is on, so a refactor can keep answering review without
+    an admin relabelling every head. Removing the label ends the exemption. `committed_at` is
+    kept for callers and no longer decides the verdict. Unreadable evidence raises.
     """
     if LARGE_REFACTOR_LABEL not in {str(name).lower() for name in labels}:
         return False
@@ -420,10 +421,6 @@ def large_refactor_approved(read, repo, number, labels, committed_at):
     if not labelled:
         return False
     latest = max(labelled, key=lambda e: e["id"])
-    if any(e.get("event") == "head_ref_force_pushed" and e["id"] > latest["id"] for e in events):
-        return False
-    if _github_time(latest["created_at"]) <= committed_at:
-        return False
     actor = latest.get("actor") or {}
     login, actor_id = actor.get("login"), actor.get("id")
     if not isinstance(login, str) or not login or type(actor_id) is not int:

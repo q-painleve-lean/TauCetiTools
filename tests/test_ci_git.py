@@ -414,10 +414,11 @@ class LargeRefactorTests(unittest.TestCase):
         events = [self.event(1, "labeled"), self.event(2, "unlabeled"), self.event(3, "labeled", login="w", actor_id=5)]
         self.assertFalse(self.approved(events, user_id=1)[0])
 
-    def test_a_later_head_or_force_push_ends_the_exemption(self):
-        self.assertFalse(self.approved([self.event(1, "labeled")], committed=self.LABELLED + 1)[0])
+    def test_the_approval_covers_later_heads_and_force_pushes(self):
+        # Downstream: the label approves the PR, so review fixes pushed after it stay exempt.
+        self.assertTrue(self.approved([self.event(1, "labeled")], committed=self.LABELLED + 1)[0])
         events = [self.event(1, "labeled"), {"id": 2, "event": "head_ref_force_pushed"}]
-        self.assertFalse(self.approved(events)[0])
+        self.assertTrue(self.approved(events)[0])
         events = [{"id": 1, "event": "head_ref_force_pushed"}, self.event(2, "labeled")]
         self.assertTrue(self.approved(events)[0])
 
