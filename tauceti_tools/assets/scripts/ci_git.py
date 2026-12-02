@@ -280,7 +280,7 @@ def lint_metadata(checkout, base, head):
 # Per-PR review caps. PR CI and the staging candidate's retained-member policy
 # both apply them through `review_size`, so the two checks cannot disagree.
 REVIEW_ADDED_LINE_CAP = 3000
-REVIEW_REMOVED_LINE_CAP = 2000
+REVIEW_REMOVED_LINE_CAP = 4000
 REVIEW_FILE_CAP = 2000
 NEW_FILE_LINE_CAP = 1250
 

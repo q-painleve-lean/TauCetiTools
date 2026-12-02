@@ -259,16 +259,18 @@ class ReviewSizeTests(unittest.TestCase):
         self.assertTrue(size["pins_changed"])
         self.assertFalse(size["too_large"])
 
-    def test_removed_line_cap_is_separate_and_lower(self):
-        self.write("TauCeti/Old.lean", 2001, start=20000)
+    def test_removed_line_cap_is_separate(self):
+        # Downstream: QPainleve's refactors delete more than they add, so 4000 removed lines.
+        self.assertEqual(ci_git.REVIEW_REMOVED_LINE_CAP, 4000)
+        self.write("TauCeti/Old.lean", 4001, start=20000)
         self.base = self.commit("base with a long file")
         (self.repo / "TauCeti/Old.lean").unlink()
         size = self.measure()
-        self.assertEqual((size["additions"], size["deletions"]), (0, 2001))
+        self.assertEqual((size["additions"], size["deletions"]), (0, 4001))
         self.assertTrue(size["too_large"])
         self.write("TauCeti/Old.lean", 1, start=20000)
         size = self.measure()
-        self.assertEqual((size["additions"], size["deletions"]), (0, 2000))
+        self.assertEqual((size["additions"], size["deletions"]), (0, 4000))
         self.assertFalse(size["too_large"])
 
     def test_large_refactor_lifts_the_three_caps_but_not_the_new_file_cap(self):
@@ -327,7 +329,7 @@ class ReviewSizeTests(unittest.TestCase):
         result = self.guards()
         self.assertEqual(result["out_of_scope"], ["lakefile.toml", "scripts/tool.py"])
         too_large, long_file, scope = result["violations"]
-        self.assertIn("too large to review: +3004 / -0 lines across 4 files (cap: 3000 added lines, 2000 removed lines", too_large)
+        self.assertIn("too large to review: +3004 / -0 lines across 4 files (cap: 3000 added lines, 4000 removed lines", too_large)
         self.assertIn("TauCeti/Long.lean: new Lean files must be at most 1250 lines (found 3001)", long_file)
         self.assertIn("lakefile.toml, scripts/tool.py", scope)
         self.assertEqual(len(self.guards(scope=False)["violations"]), 2)

@@ -771,7 +771,7 @@ jobs:
           printf '%s\n' "$size" > "$RUNNER_TEMP/review-size.json"
           read -r adds dels files pins too_large < <(printf '%s' "$size" | jq -r \
             '"\(.additions) \(.deletions) \(.files) \(.pins_changed) \(.too_large)"' 2>/dev/null) || true
-          echo "diff size: +$adds / -$dels across $files files (cap: 3000 added, 2000 removed, 2000 files)"
+          echo "diff size: +$adds / -$dels across $files files (cap: 3000 added, 4000 removed, 2000 files)"
           # Fail closed on missing or non-numeric data: [ -gt ] errors on garbage but an `if`
           # would swallow that as false, silently passing the guard.
           if ! [[ "$adds" =~ ^[0-9]+$ && "$dels" =~ ^[0-9]+$ && "$files" =~ ^[0-9]+$ \
@@ -2058,7 +2058,7 @@ jobs:
           elif [ "${{ env.INFRA }}" = "1" ] && [ "${{ env.INTEGRATION_BAD }}" != "1" ]; then
             sc_state=failure; sc_desc="trusted scope/config checks did not complete — see the run; human review may be required"
           elif [ "${{ env.TOO_LARGE }}" = "1" ]; then
-            sc_state=failure; sc_desc="diff exceeds 3000 added lines, 2000 removed lines or 2000 files — split into smaller PRs to keep review manageable"
+            sc_state=failure; sc_desc="diff exceeds 3000 added lines, 4000 removed lines or 2000 files — split into smaller PRs to keep review manageable"
           elif [ "${{ env.DIFF_UNKNOWN }}" = "1" ]; then
             sc_state=failure; sc_desc="could not measure the PR diff from local Git objects — re-run pr-build"
           elif [ "${{ env.NEWFILE_TOO_LONG }}" = "1" ]; then
