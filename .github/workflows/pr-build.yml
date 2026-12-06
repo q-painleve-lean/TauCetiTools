@@ -547,6 +547,14 @@ jobs:
             --head "$SOURCE_HEAD" --base "$SOURCE_BASE" --mergebase "$SOURCE_MERGEBASE" \
             --github-env "$GITHUB_ENV"
 
+      - name: Reclaim unused hosted-runner SDK storage before Lean caches
+        id: reclaim-hosted-storage
+        if: ${{ env.INFRA != '1' && vars.CI_RECLAIM_HOSTED_RUNNER_STORAGE == 'true' && runner.environment == 'github-hosted' && runner.os == 'Linux' }}
+        env:
+          PYTHONPATH: ${{ github.workspace }}/.tauceti-tools
+          TAUCETI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 -m tauceti_tools.ci_runner_storage
+
       - name: Checkout the exact candidate head (untrusted contents, no credentials)
         if: ${{ env.INFRA != '1' }}
         env:
@@ -1627,10 +1635,18 @@ jobs:
           # The build phase's observations keep the artifact's ci-host-resources.json name; each
           # later phase writes its own file beside it.
           resource_observer=()
-          if [ "$CI_RESOURCE_EXPERIMENT" = "1" ]; then
+          log_hosted_resources=false
+          if [ "${SANDBOX_PHASE:-}" = build ] && [ '${{ steps.reclaim-hosted-storage.outcome }}' = success ]; then
+            log_hosted_resources=true
+          fi
+          if [ "$CI_RESOURCE_EXPERIMENT" = "1" ] || [ "$log_hosted_resources" = true ]; then
             resource_out="$RUNNER_TEMP/ci-host-resources.json"
             if [ "$SANDBOX_PHASE" != build ]; then resource_out="$RUNNER_TEMP/ci-host-resources-$SANDBOX_PHASE.json"; fi
-            resource_observer=(python3 gate/scripts/ci_host_resources.py --out "$resource_out" --)
+            resource_observer=(python3 gate/scripts/ci_host_resources.py --out "$resource_out")
+            if [ "$log_hosted_resources" = true ]; then
+              resource_observer+=(--log-workspace "$GITHUB_WORKSPACE")
+            fi
+            resource_observer+=(--)
           fi
           progress_observer=()
           if [ -f gate/scripts/ci_live_progress.py ]; then
@@ -2111,6 +2127,7 @@ jobs:
 
       - name: Upload trusted tested H B T identity
         if: always()
+        timeout-minutes: 3
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: tested-integration-${{ github.run_attempt }}
@@ -2120,7 +2137,7 @@ jobs:
 
       # Host resource observations are outside all candidate-writable mounts.
       - name: Upload trusted host resource observations (statistics only)
-        if: ${{ always() && vars.CI_RESOURCE_EXPERIMENT == '1' }}
+        if: ${{ always() && (vars.CI_RESOURCE_EXPERIMENT == '1' || steps.reclaim-hosted-storage.outcome == 'success') }}
         continue-on-error: true
         timeout-minutes: 3
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

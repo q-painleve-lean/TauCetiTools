@@ -13,6 +13,7 @@ import sys
 import tempfile
 import textwrap
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -42,6 +43,20 @@ class HostResourcesTests(unittest.TestCase):
                 self.assertGreater(value['command_max_process_rss_bytes'], 0)
                 self.assertLessEqual(value['samples'], host.MAX_SAMPLES)
                 self.assertGreaterEqual(value['sampler_cpu_s'], 0)
+
+    def test_workspace_headroom_is_logged_before_a_failed_command(self):
+        gib = 2**30
+        sample = {'missing': [], 'host_used_bytes': 3 * gib, 'host_memory_total_bytes': 8 * gib}
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / 'record.json'
+            arguments = ['ci_host_resources.py', '--out', str(out), '--log-workspace', directory,
+                         '--', sys.executable, '-c', 'raise SystemExit(7)']
+            with (patch.object(sys, 'argv', arguments),
+                  patch.object(host, 'snapshot', return_value=sample),
+                  patch.object(host.shutil, 'disk_usage', return_value=SimpleNamespace(free=13 * gib)),
+                  contextlib.redirect_stdout(io.StringIO()) as stdout):
+                self.assertEqual(host.main(), 7)
+            self.assertIn('workspace disk free 13.0 GiB; host memory available 5.0 GiB', stdout.getvalue())
 
     def test_record_names_the_sandboxed_phase_it_observed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -445,10 +460,11 @@ class HostResourcesTests(unittest.TestCase):
             self.assertFalse(self.publication(root)['complete'])
 
     def test_workflow_output_is_outside_candidate_mounts_and_nonfatal(self):
-        workflow = (HERE.parent / '.github/workflows/pr-build.yml').read_text()
+        root = next(p for p in HERE.parents if (p / '.github/workflows/pr-build.yml').is_file())
+        workflow = (root / '.github/workflows/pr-build.yml').read_text()
         # The output is a host path under RUNNER_TEMP, given directly or through `resource_out`.
         self.assertRegex(workflow, r'python3 gate/scripts/ci_host_resources\.py --out '
-                                   r'"\$(?:RUNNER_TEMP/ci-host-resources\.json|resource_out)" --')
+                                   r'"\$(?:RUNNER_TEMP/ci-host-resources\.json|resource_out)"\)')
         self.assertIn('"$RUNNER_TEMP/ci-host-resources', workflow)
         self.assertIn('env -i /usr/bin/bwrap', workflow)
         self.assertNotIn('--bind "$RUNNER_TEMP"', workflow)
@@ -456,7 +472,8 @@ class HostResourcesTests(unittest.TestCase):
         step = workflow.split('- name: Upload trusted host resource observations')[1].split('- name:')[0]
         self.assertIn("vars.CI_RESOURCE_EXPERIMENT == '1'", step)
         self.assertIn('continue-on-error: true', step)
-        publication = (HERE.parent / '.github/workflows/publish-lake-cache.yml').read_text()
+        templates = root / 'tauceti_tools/assets/project'
+        publication = ((templates if templates.is_dir() else root) / '.github/workflows/publish-lake-cache.yml').read_text()
         observe = publication.split('- name: Observe publication volume')[1]
         self.assertNotIn('LAKE_CACHE_KEY', observe)
         self.assertRegex(observe, r'publisher-tools/(?:tauceti_tools/assets/)?scripts/ci_publication_observation\.py')
