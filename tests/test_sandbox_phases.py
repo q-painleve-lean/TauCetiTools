@@ -149,6 +149,26 @@ class WorkflowPhaseSteps(unittest.TestCase):
                 self.assertNotIn('secrets.', json.dumps(step))
                 self.assertNotIn('continue-on-error', step)
 
+    def test_hosted_lean_thread_setting_is_scoped_and_validated(self):
+        run = self.phase_steps[0]['run']
+        self.assertIn('"${hosted_lean_threads[@]}"', run)
+        start = run.index('hosted_lean_threads=()')
+        end = run.index('progress_observer=()', start)
+        for runner, value, options in [
+            ('github-hosted', '2', '--setenv LEAN_NUM_THREADS 2'),
+            ('github-hosted', '', ''),
+            ('github-hosted', '2 9', ''),
+            ('self-hosted', '2', ''),
+        ]:
+            with self.subTest(runner=runner, value=value):
+                setup = run[start:end].replace('${{ runner.environment }}', runner)
+                result = subprocess.run(
+                    ['bash', '-euo', 'pipefail', '-c', setup + 'printf "<%s>\n" "${hosted_lean_threads[*]}"'],
+                    env={**os.environ, 'CI_HOSTED_LEAN_THREADS': value},
+                    text=True, capture_output=True, check=True,
+                )
+                self.assertEqual(result.stdout.splitlines()[-1], f'<{options}>')
+
     def test_build_step_combines_the_phase_outcomes(self):
         build = self.steps[self.indices[-1] + 1]
         self.assertEqual(build['id'], 'build')

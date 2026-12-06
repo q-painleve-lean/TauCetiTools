@@ -308,6 +308,7 @@ jobs:
       LAKE_RESTORE_ARTIFACTS: ""
       LAKE_CACHE_DIR: ""
       CI_SOURCE_OBJECTS: ""
+      CI_HOSTED_LEAN_THREADS: ${{ vars.CI_HOSTED_LEAN_THREADS }}
       # Enabled only for a merge-group commit when the upload service is configured. The
       # sandbox then stages the fully audited root-package outputs for the isolated publisher.
       STAGE_LAKE_CACHE: ""
@@ -1648,6 +1649,11 @@ jobs:
             fi
             resource_observer+=(--)
           fi
+          hosted_lean_threads=()
+          if [ '${{ runner.environment }}' = github-hosted ] && [[ "${CI_HOSTED_LEAN_THREADS:-}" =~ ^[1-9][0-9]?$ ]]; then
+            hosted_lean_threads=(--setenv LEAN_NUM_THREADS "$CI_HOSTED_LEAN_THREADS")
+            echo "GitHub-hosted sandbox: LEAN_NUM_THREADS=$CI_HOSTED_LEAN_THREADS"
+          fi
           progress_observer=()
           if [ -f gate/scripts/ci_live_progress.py ]; then
             progress_observer=(python3 gate/scripts/ci_live_progress.py --telemetry "$PWD/pr/.lake/telemetry" --)
@@ -1667,6 +1673,7 @@ jobs:
             --remount-ro / \
             --setenv PATH "$HOME/.elan/bin:/usr/bin:/bin" \
             --setenv HOME "$HOME" --setenv CI "${CI:-}" \
+            "${hosted_lean_threads[@]}" \
             --setenv LAKE_NO_CACHE "${LAKE_NO_CACHE:-}" \
             --setenv LAKE_ARTIFACT_CACHE "${LAKE_ARTIFACT_CACHE:-}" \
             --setenv LAKE_RESTORE_ARTIFACTS "${LAKE_RESTORE_ARTIFACTS:-}" \
