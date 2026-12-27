@@ -13,12 +13,14 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import threading
 import time
 
 INTERVAL = 5
+LOG_INTERVAL = 60
 MAX_SAMPLES = 2880
 DESCENDANT_GRACE = 1.0
 MAX_READ = 65536
@@ -74,7 +76,8 @@ def snapshot():
 
 
 class Sampler:
-    def __init__(self):
+    def __init__(self, log_workspace=None):
+        self.log_workspace = log_workspace
         self.first = self.last = None
         self.peak = None
         self.peak_fraction = None  # (fraction, used, total) of the sample nearest its total
@@ -110,6 +113,8 @@ class Sampler:
                     total = value.get('host_memory_total_bytes')
                     if total and (self.peak_fraction is None or value['host_used_bytes'] / total > self.peak_fraction[0]):
                         self.peak_fraction = (value['host_used_bytes'] / total, value['host_used_bytes'], total)
+                if self.log_workspace and (self.samples - 1) % (LOG_INTERVAL // INTERVAL) == 0:
+                    self.log_headroom(value)
             except Exception:
                 self.missing.add('sampler-error')
             finally:
@@ -118,6 +123,16 @@ class Sampler:
             return True
         finally:
             self.lock.release()
+
+    def log_headroom(self, value):
+        try:
+            disk = f"{shutil.disk_usage(self.log_workspace).free / 2**30:.1f} GiB"
+        except OSError:
+            disk = 'unavailable'
+        total = value.get('host_memory_total_bytes')
+        used = value.get('host_used_bytes')
+        memory = f"{(total - used) / 2**30:.1f} GiB" if total is not None and used is not None else 'unavailable'
+        print(f"Build resources: workspace disk free {disk}; host memory available {memory}", flush=True)
 
     def watch(self, done):
         while self.attempts < MAX_SAMPLES and not done.wait(INTERVAL):
@@ -211,13 +226,14 @@ def memory_warning(record):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', required=True)
+    parser.add_argument('--log-workspace', help='Log free workspace space and host memory during the command')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
     if not command:
         parser.error('a command is required')
     started, start = now(), time.monotonic()
-    sampler, done = Sampler(), threading.Event()
+    sampler, done = Sampler(args.log_workspace), threading.Event()
     try:
         sampler.sample()
     except Exception:
