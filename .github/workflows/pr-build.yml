@@ -2040,6 +2040,7 @@ jobs:
         if: ${{ !cancelled() && env.INFRA != '1' && env.ATTESTED != 'true' && (success() || (env.IS_BATCH == 'true' && steps.sandbox_build.outcome == 'success')) }}
         env:
           SANDBOX_PHASE: audits
+          RECLAIM_STORAGE_OUTCOME: ${{ steps.reclaim-hosted-storage.outcome }}
           # Read only by the build phase; every phase step shares one environment.
           HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '180' }}
           CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
@@ -2057,6 +2058,7 @@ jobs:
         if: ${{ !cancelled() && env.INFRA != '1' && env.ATTESTED != 'true' && (success() || (env.IS_BATCH == 'true' && steps.sandbox_build.outcome == 'success')) }}
         env:
           SANDBOX_PHASE: module-system
+          RECLAIM_STORAGE_OUTCOME: ${{ steps.reclaim-hosted-storage.outcome }}
           # Read only by the build phase; every phase step shares one environment.
           HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '180' }}
           CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
@@ -2074,6 +2076,7 @@ jobs:
         if: ${{ !cancelled() && env.INFRA != '1' && env.ATTESTED != 'true' && (success() || (env.IS_BATCH == 'true' && steps.sandbox_build.outcome == 'success')) }}
         env:
           SANDBOX_PHASE: lint-env
+          RECLAIM_STORAGE_OUTCOME: ${{ steps.reclaim-hosted-storage.outcome }}
           # Read only by the build phase; every phase step shares one environment.
           HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '180' }}
           CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
@@ -2091,6 +2094,7 @@ jobs:
         if: ${{ !cancelled() && env.INFRA != '1' && env.ATTESTED != 'true' && (success() || (env.IS_BATCH == 'true' && steps.sandbox_build.outcome == 'success')) }}
         env:
           SANDBOX_PHASE: lint-style
+          RECLAIM_STORAGE_OUTCOME: ${{ steps.reclaim-hosted-storage.outcome }}
           # Read only by the build phase; every phase step shares one environment.
           HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '180' }}
           CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
@@ -2108,6 +2112,7 @@ jobs:
         if: ${{ !cancelled() && env.INFRA != '1' && (success() || (env.IS_BATCH == 'true' && steps.sandbox_build.outcome == 'success')) }}
         env:
           SANDBOX_PHASE: finish
+          RECLAIM_STORAGE_OUTCOME: ${{ steps.reclaim-hosted-storage.outcome }}
           # Read only by the build phase; every phase step shares one environment.
           HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '180' }}
           CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
@@ -2131,6 +2136,7 @@ jobs:
         continue-on-error: true
         env:
           SANDBOX_PHASE: partial
+          RECLAIM_STORAGE_OUTCOME: ${{ steps.reclaim-hosted-storage.outcome }}
           # Read only by the build phase; every phase step shares one environment.
           HOSTED_BUILD_TIMEOUT_MINUTES: ${{ vars.HOSTED_BUILD_TIMEOUT_MINUTES || '180' }}
           CI_RESOURCE_EXPERIMENT: ${{ vars.CI_RESOURCE_EXPERIMENT }}
