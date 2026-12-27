@@ -1,7 +1,9 @@
 """Bounded Git transport and reusable exact-commit snapshots for source consumers."""
 
 import contextlib
+import contextvars
 import fcntl
+import glob
 import os
 import re
 import signal
@@ -9,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 # Blob-id abbreviation on `index` lines, as GitHub renders them for TauCeti today. Cosmetic: the
 # patch digest normalises these ids away.
@@ -48,15 +51,22 @@ ENV_ALLOW = (
 
 PREPARATION_WAIT_EXIT = 83
 
+# Descriptors of the snapshot cache locks this thread holds. Every git started while one is held
+# inherits it, so a cache's flock is released only once its owner and that owner's git have all
+# exited: a replacement owner cannot take the cache while a dying owner's git still writes there.
+_HELD_LOCKS = contextvars.ContextVar("held_cache_locks", default=())
+
 # The parent's pipe owns this process group, including remote helpers. Unlike a
 # timer in the CLI, this guardian also observes SIGKILL/owner death on EOF.
+# The guardian passes the held cache-lock descriptors (argv[2], comma-separated) on to git.
 _GIT_OWNER = """import os,signal,subprocess,sys,threading
 fd=int(sys.argv[1])
+held=tuple(int(n) for n in sys.argv[2].split(",") if n)
 def owner_gone():
  while os.read(fd,1): pass
  os.killpg(os.getpgrp(),signal.SIGKILL)
 threading.Thread(target=owner_gone,daemon=True).start()
-child=subprocess.Popen(sys.argv[2:])
+child=subprocess.Popen(sys.argv[3:],pass_fds=held)
 rc=child.wait()
 os._exit(rc if rc>=0 else 128-rc)
 """
@@ -120,17 +130,19 @@ def _du(path):
     return total
 
 
-def _git(d, args, env, timeout, sink=None, limit=MAX_BYTES, stdin=b"", disk_cap=None, config=()):
+def _git(d, args, env, timeout, sink=None, limit=MAX_BYTES, stdin=b"", disk_cap=None, disk_held=0, config=()):
     """Run `git -C d args` with `stdin`, streaming stdout into `sink` (a binary file) up to `limit`
     bytes, killing git's whole process group at `timeout` or, when `disk_cap` is given, as soon as
     the repository directory `d` grows past it (checked every 0.1 s while git runs, so a fast
-    download can overshoot slightly before the kill, and once more after it exits). Returns stdout bytes when `sink` is None. Raises
-    RuntimeError on failure, timeout, or overflow."""
+    download can overshoot slightly before the kill, and once more after it exits). `disk_held` is
+    the size of what `d` already held when that should not count, as in a cache of earlier fetches.
+    Returns stdout bytes when `sink` is None. Raises RuntimeError on failure, timeout, or overflow."""
     name = args[0]
     with tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as inp:
         inp.write(stdin)
         inp.seek(0)
         reader, owner = os.pipe()
+        held = _HELD_LOCKS.get()
         try:
             p = subprocess.Popen(
                 [
@@ -138,6 +150,7 @@ def _git(d, args, env, timeout, sink=None, limit=MAX_BYTES, stdin=b"", disk_cap=
                     "-c",
                     _GIT_OWNER,
                     str(reader),
+                    ",".join(map(str, held)),
                     "git",
                     "-c",
                     "maintenance.autoDetach=false",
@@ -153,7 +166,7 @@ def _git(d, args, env, timeout, sink=None, limit=MAX_BYTES, stdin=b"", disk_cap=
                 stderr=err,
                 env=env,
                 start_new_session=True,
-                pass_fds=(reader,),
+                pass_fds=(reader, *held),
             )
         except OSError as e:
             os.close(owner)
@@ -164,16 +177,17 @@ def _git(d, args, env, timeout, sink=None, limit=MAX_BYTES, stdin=b"", disk_cap=
         lock = threading.Lock()
 
         def kill(reason):
-            # Only while git is unreaped (`done` is set before the reaping wait), so a recycled PID
-            # is never signalled.
+            # Only while git is unreaped, so a recycled PID is never signalled: `done` is set,
+            # under this lock, no later than the reaping wait, and a reap also sets `p.returncode`,
+            # which covers an interrupt landing between poll() and done.set().
             with lock:
-                if not done.is_set():
+                if not done.is_set() and p.returncode is None:
                     reason.set()
                     _killpg(p)
 
         def watch_disk():
             while not done.wait(0.1):
-                if _du(d) > disk_cap:
+                if _du(d) - disk_held > disk_cap:
                     kill(too_big)
                     return
 
@@ -198,7 +212,17 @@ def _git(d, args, env, timeout, sink=None, limit=MAX_BYTES, stdin=b"", disk_cap=
                     sink.write(chunk)
             # Wait for git to exit WITHOUT reaping it, so the timer and the watcher can still
             # kill it safely until `done` is set below.
-            os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)
+            if hasattr(os, "waitid"):
+                os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)
+            else:
+                # CPython has no os.waitid on macOS before 3.13. Reap under kill()'s lock instead,
+                # setting `done` before releasing it. stdout is at EOF, so git is normally exiting.
+                while True:
+                    with lock:
+                        if p.poll() is not None:
+                            done.set()
+                            break
+                    time.sleep(0.01)
         except BaseException:
             kill(threading.Event())
             raise
@@ -212,7 +236,7 @@ def _git(d, args, env, timeout, sink=None, limit=MAX_BYTES, stdin=b"", disk_cap=
             p.wait()
             p.stdout.close()
             os.close(owner)
-        if disk_cap is not None and _du(d) > disk_cap:
+        if disk_cap is not None and _du(d) - disk_held > disk_cap:
             too_big.set()  # grew past the cap between two checks
         if too_big.is_set():
             raise RuntimeError(f"git {name}: the objects downloaded exceed the {disk_cap}-byte limit")
@@ -255,6 +279,8 @@ def snapshot(
             os.makedirs(cache_dir, mode=0o700, exist_ok=True)
             lock = lifetime.enter_context(open(os.fspath(cache_dir) + ".lock", "a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
+            held = _HELD_LOCKS.set((*_HELD_LOCKS.get(), lock.fileno()))
+            lifetime.callback(_HELD_LOCKS.reset, held)
             directory = os.fspath(cache_dir)
         run_git(directory, ["init", "-q", "--bare"], env, FETCH_TIMEOUT)
         run_git(directory, ["config", "remote.origin.url", remote], env, FETCH_TIMEOUT)
@@ -273,12 +299,26 @@ def snapshot(
                               DIFF_TIMEOUT, stdin=(base+'\n'+head+'\n').encode())
             known = objects.decode().splitlines() == [base+' commit', head+' commit']
         if not known:
+            if cache_dir is not None:
+                # A fetch killed at its timeout, disk cap or interruption leaves its shallow.lock here,
+                # where it would fail every later fetch. Our flock excludes any live fetch: every git
+                # inherits the flock (_HELD_LOCKS), so it outlives a killed owner until _GIT_OWNER has
+                # killed that owner's git too. The lock is therefore stale.
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(directory, "shallow.lock"))
+                # So is its partial pack, which no longer counts towards the next fetch's disk cap.
+                for partial in glob.glob("objects/pack/tmp_pack_*", root_dir=directory):
+                    os.unlink(os.path.join(directory, partial))
             run_git(
                 directory,
                 [
                     "fetch",
                     "-q",
                     "--no-tags",
+                    # `merge_base` fetches many times into one cache that lives for one run. Past
+                    # gc.autoPackLimit packs, automatic gc would write a second copy of that cache inside
+                    # this fetch, and `disk_cap` would kill it, leaving the packs for the next fetch.
+                    *(['--no-auto-maintenance'] if ancestry else []),
                     *(['--unshallow'] if ancestry and shallow else [] if ancestry else ['--depth', '1']),
                     *([] if complete else ['--filter=tree:0' if ancestry else '--filter=blob:none']),
                     "origin",
@@ -287,6 +327,7 @@ def snapshot(
                 env,
                 None if complete else FETCH_TIMEOUT,
                 disk_cap=fetch_limit,
+                disk_held=_du(directory) if cache_dir is not None and fetch_limit is not None else 0,
                 config=("http.lowSpeedLimit=1", f"http.lowSpeedTime={FETCH_TIMEOUT}") if complete else (),
             )
         yield directory, env

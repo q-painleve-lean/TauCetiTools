@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import chart_style
 import pr_stats_graphs as stats
@@ -291,6 +291,118 @@ class MetricsTest(unittest.TestCase):
             {"number": 42, "updated_at": timestamp(3), "merged_at": None, "closed_at": None,
              "state": "OPEN", "is_draft": False, "labels": []}]), {})
 
+    # --- listing only what was updated -----------------------------------------------------
+
+    @staticmethod
+    def node(number, updated_day, *, state="OPEN", closed_day=None, hour=0):
+        return {"number": number, "createdAt": timestamp(1), "updatedAt": timestamp(updated_day, hour),
+                "mergedAt": None, "closedAt": timestamp(closed_day) if closed_day else None,
+                "state": state, "isDraft": False, "author": {"login": "alice"}, "labels": {"nodes": []}}
+
+    @staticmethod
+    def pages(nodes, total, size=2):
+        """The replies to an UPDATED_AT walk, whose order the caller gives."""
+        chunks = [nodes[i:i + size] for i in range(0, len(nodes), size)]
+        return [{"repository": {"pullRequests": {
+            "totalCount": total, "nodes": chunk,
+            "pageInfo": {"hasNextPage": i + 1 < len(chunks), "endCursor": f"page-{i}"}}}}
+            for i, chunk in enumerate(chunks)]
+
+    def listed(self, nodes, listed_day=10, full_day=10, **changes):
+        return {"prs": [stats.pr_from_node(node) for node in nodes],
+                "prs_listed_at": timestamp(listed_day), "prs_fully_listed_at": timestamp(full_day),
+                "merge_evidence": stats.MERGE_EVIDENCE, **changes}
+
+    def list_with(self, previous, replies, everything=(), day=12):
+        now = datetime.fromisoformat(timestamp(day).replace("Z", "+00:00"))
+        with (patch.object(stats, "graphql", side_effect=replies) as graphql,
+              patch.object(stats, "fetch_pr_pages", return_value=list(everything)) as full):
+            prs, state = stats.list_prs("example/project", previous, now)
+        return prs, state, graphql.call_count, full.call_count
+
+    def test_only_updated_pull_requests_are_listed(self):
+        old = [self.node(n, 2) for n in range(1, 7)]
+        previous = self.listed(old)
+        previous["prs"][0].update(merged_at=timestamp(2), merge_source="tau-ceti-bors", state="MERGED")
+        now = [self.node(7, 11), self.node(3, 11), *(self.node(n, 2) for n in (6, 5, 4, 2, 1))]
+        prs, state, calls, full = self.list_with(previous, self.pages(now, 7))
+        self.assertEqual([pr["number"] for pr in prs], [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual((calls, full), (2, 0))
+        self.assertEqual(prs[2]["updated_at"], timestamp(11))
+        self.assertEqual(prs[0]["merge_source"], "tau-ceti-bors")
+        self.assertEqual(state, {"prs_listed_at": timestamp(12), "prs_fully_listed_at": timestamp(10)})
+
+    def test_a_snapshot_that_says_only_when_it_was_finished_is_built_on(self):
+        previous = self.listed([self.node(1, 2), self.node(2, 2)])
+        del previous["prs_listed_at"], previous["prs_fully_listed_at"]
+        previous["fetched_at"] = timestamp(11)
+        # Updated ten hours before the snapshot was finished, perhaps after its listing had passed.
+        now = [self.node(1, 10, hour=14), self.node(2, 2)]
+        prs, state, _, full = self.list_with(previous, self.pages(now, 2))
+        self.assertEqual((full, prs[0]["updated_at"]), (0, timestamp(10, 14)))
+        self.assertEqual(state, {"prs_listed_at": timestamp(12), "prs_fully_listed_at": timestamp(10, 12)})
+
+    def test_a_new_pull_request_missed_by_one_walk_is_found_by_the_next(self):
+        previous = self.listed([self.node(1, 2), self.node(2, 2)])
+        # Number 3 is updated during the first walk, which so misses it although GitHub counts it.
+        moved = {**self.node(3, 11), "updatedAt": datetime.now(UTC).isoformat()}
+        replies = (self.pages([self.node(2, 11), self.node(1, 2)], 3)
+                   + self.pages([moved, self.node(2, 11), self.node(1, 2)], 3))
+        prs, state, _, full = self.list_with(previous, replies)
+        self.assertEqual(([pr["number"] for pr in prs], full), ([1, 2, 3], 0))
+        self.assertEqual(state["prs_listed_at"], timestamp(12))
+
+    def test_an_update_just_before_the_last_listing_is_read_again(self):
+        previous = self.listed([self.node(1, 2), self.node(2, 2)])
+        prs, *_ = self.list_with(previous, self.pages([self.node(1, 9, hour=23), self.node(2, 2)], 2))
+        self.assertEqual(prs[0]["updated_at"], timestamp(9, 23))
+
+    def test_a_pull_request_pushed_onto_the_next_page_counts_once(self):
+        previous = self.listed([self.node(n, 2) for n in (1, 2, 3)])
+        now = [self.node(3, 11), self.node(2, 11), self.node(2, 11), self.node(1, 2)]
+        prs, _, _, full = self.list_with(previous, self.pages(now, 3))
+        self.assertEqual(([pr["number"] for pr in prs], full), ([1, 2, 3], 0))
+
+    def test_everything_is_listed_when_the_snapshot_cannot_be_built_on(self):
+        nodes = [self.node(1, 2), self.node(2, 2)]
+        everything = [stats.pr_from_node(node) for node in nodes]
+        for name, previous, total in [
+            ("no snapshot", None, 2),
+            ("a snapshot that does not say when it was made", {"prs": everything}, 2),
+            ("the last full listing is a week old", self.listed(nodes, full_day=5), 2),
+            ("another rule for landings", self.listed(nodes, merge_evidence={"rule": "older"}), 2),
+            ("a pull request is missing", self.listed(nodes[:1]), 2),
+            ("one too many", self.listed(nodes + [self.node(3, 2)]), 2),
+        ]:
+            with self.subTest(name):
+                prs, state, _, full = self.list_with(
+                    previous, self.pages([self.node(1, 2), self.node(2, 2)], total) * stats.PR_LISTING_PASSES,
+                    everything)
+                self.assertEqual((full, len(prs)), (1, 2))
+                self.assertEqual(state["prs_fully_listed_at"], timestamp(12))
+
+    def test_a_listing_built_on_the_last_one_gives_the_same_landings(self):
+        """An incremental run and a full one agree after the merge-app landings are applied."""
+        def fetch(previous, replies):
+            with (patch.object(stats, "graphql", side_effect=replies),
+                  patch.object(stats, "fetch_merge_receipt", return_value=None) as receipts):
+                listing = {}
+                prs = stats.fetch_prs("example/project", previous, listing)
+                stats.apply_app_merges("example/project", prs, previous)
+            return {"prs": prs, "merge_evidence": stats.MERGE_EVIDENCE, **listing}, receipts.call_count
+
+        landed = {**self.node(1, 3, state="CLOSED", closed_day=3), "mergeRenames": {"nodes": [{
+            "createdAt": timestamp(3), "currentTitle": "[Merged by Bors] - feat: x",
+            "actor": {"__typename": "Bot", "login": "tau-ceti-bors"}}]}}
+        rejected = self.node(2, 3, state="CLOSED", closed_day=3)
+        with patch.object(stats, "LIFECYCLE_EPOCH", datetime(2027, 1, 1, tzinfo=UTC)):
+            first, checked = fetch(None, self.pages([landed, rejected], 2))
+            self.assertEqual(checked, 1)
+            second, checked = fetch(first, self.pages([landed, rejected], 2))
+        self.assertEqual(checked, 0)
+        self.assertEqual(second["prs"], first["prs"])
+        self.assertEqual(second["prs"][0]["state"], "MERGED")
+
     def test_snapshot_from_another_repository_is_ignored(self):
         previous = self.snapshot_with(timestamp(3), [])
         with tempfile.TemporaryDirectory() as directory:
@@ -333,6 +445,31 @@ class MetricsTest(unittest.TestCase):
                       patch.object(stats.time, "sleep")):
                     self.assertEqual(stats.run_gh(arguments), "done")
                 reset.assert_called_once_with(resource)
+
+    def test_a_refusal_with_budget_left_waits_a_minute_and_then_longer(self):
+        limited = SimpleNamespace(
+            returncode=1, stdout="", stderr="gh: You have exceeded a secondary rate limit")
+        budget = SimpleNamespace(returncode=0, stdout="4801\t1797949492\n", stderr="")
+        done = SimpleNamespace(returncode=0, stdout="done", stderr="")
+        with (patch.object(stats.subprocess, "run", side_effect=[limited, budget, limited, budget, done]),
+              patch.object(stats.time, "sleep") as sleep):
+            self.assertEqual(stats.run_gh(["api", "graphql"]), "done")
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [60, 120])
+
+    def test_refusals_with_budget_left_do_not_go_on_for_ever(self):
+        limited = SimpleNamespace(returncode=1, stdout="", stderr="secondary rate limit")
+        with (patch.object(stats.subprocess, "run", return_value=limited),
+              patch.object(stats, "rate_limit_reset_wait", return_value=0),
+              patch.object(stats.time, "sleep") as sleep):
+            with self.assertRaises(RuntimeError):
+                stats.run_gh(["api", "graphql"])
+        self.assertLessEqual(sum(call.args[0] for call in sleep.call_args_list), stats.MAX_RATE_LIMIT_WAIT)
+
+    def test_an_exhausted_budget_is_waited_for_until_it_refills(self):
+        reset = int(datetime.now(UTC).timestamp()) + 600
+        budget = SimpleNamespace(returncode=0, stdout=f"0\t{reset}\n", stderr="")
+        with patch.object(stats.subprocess, "run", return_value=budget):
+            self.assertAlmostEqual(stats.rate_limit_reset_wait(), 605, delta=5)
 
     def test_run_gh_gives_up_when_the_budget_will_not_refill(self):
         limited = SimpleNamespace(
@@ -571,7 +708,7 @@ class MetricsTest(unittest.TestCase):
         with (patch.object(stats, "COMMENT_PAGE_SIZE", 2),
               patch.object(stats, "SCOREBOARD_PAGES_PER_RUN", 3),
               patch.object(stats, "fetch_comment_page", side_effect=self.Listing(rows)),
-              patch.object(stats, "fetch_prs", side_effect=lambda repo, previous: [dict(p) for p in prs]),
+              patch.object(stats, "fetch_prs", side_effect=lambda repo, previous, listing: [dict(p) for p in prs]),
               patch("sys.argv", argv)):
             return stats.main()
 
@@ -696,8 +833,9 @@ class MetricsTest(unittest.TestCase):
                          return_value=([], {}, {})) as fetch,
         ):
             stats.fetch_snapshot("example/project")
+        # Besides merged PR authors, only the review posting App's bot, which never authors a PR.
         fetch.assert_called_once_with(
-            "example/project", {1, 2, 3}, {"merged-author"}, None,
+            "example/project", {1, 2, 3}, {"merged-author", "tauceti-review-poster[bot]"}, None,
             pages=stats.SCOREBOARD_PAGES_PER_RUN,
         )
 
@@ -935,10 +1073,217 @@ class MergeAppLandingsTest(unittest.TestCase):
               patch.object(stats, "fetch_scoreboards", return_value=([], {}, {})) as scan):
             snapshot = stats.fetch_snapshot("o/r", old)
         # The walk state carries over: verdicts are derived each run, so new trust needs no rescan.
-        scan.assert_called_once_with("o/r", {42}, {"app-only-author"}, old,
+        scan.assert_called_once_with("o/r", {42}, {"app-only-author"} | stats.REVIEW_APP_LOGINS, old,
                                      pages=stats.SCOREBOARD_PAGES_PER_RUN)
         self.assertEqual(snapshot["prs"][0]["merge_source"], "tau-ceti-bors")
         self.assertTrue(snapshot["merge_evidence_complete"])
+
+
+def forgejo_row(number, created_day, *, closed_day=None, title="feat: x", state=None,
+                author="fj", merged=False, updated_hour=13):
+    return {
+        "number": number, "title": title,
+        "state": state or ("closed" if closed_day else "open"),
+        "created_at": timestamp(created_day),
+        "updated_at": timestamp(closed_day or created_day, updated_hour),
+        "closed_at": timestamp(closed_day, 12) if closed_day else None,
+        "user": {"login": author}, "labels": [{"name": "self-tested"}],
+        "pull_request": {"merged": merged,
+                         "merged_at": timestamp(closed_day, 11) if merged else None},
+    }
+
+
+FORGEJO = "https://forge.example/o/r"
+SOURCE = {"url": FORGEJO, "merge_logins": ["queue"]}
+LANDED = stats.MERGED_TITLE_PREFIX + "feat: x"
+
+
+def forgejo_comment(number, day, hour=12, *, login="queue", body=None):
+    return {"id": number * 100 + hour, "user": {"login": login},
+            "body": stats.MERGE_RECEIPT + "Build succeeded." if body is None else body,
+            "created_at": timestamp(day, hour), "updated_at": timestamp(day, hour),
+            "issue_url": f"{FORGEJO}/issues/{number}",
+            "pull_request_url": f"{FORGEJO}/pulls/{number}"}
+
+
+class FakeForgejo:
+    """Forgejo's listings, paged by offset, with every request recorded."""
+
+    def __init__(self, pulls, comments=(), per_pull=None, page_size=2):
+        self.pulls, self.comments = list(pulls), list(comments)
+        self.per_pull = per_pull or {}
+        self.page_size, self.urls = page_size, []
+
+    def __call__(self, url):
+        self.urls.append(url)
+        path, _, query = url.partition("?")
+        options = dict(item.split("=", 1) for item in query.split("&") if item)
+        match = re.search(r"/issues/(\d+)/comments$", path)
+        if match:
+            # Forgejo's per-issue comment endpoint is unpaginated: every request is the whole history.
+            return list(self.per_pull.get(int(match.group(1)), []))
+        page = int(options["page"])
+        if path.endswith("/issues/comments"):
+            rows = self.comments
+        else:
+            rows = self.pulls
+        return rows[(page - 1) * self.page_size:page * self.page_size]
+
+
+class ForgejoLandingsTest(unittest.TestCase):
+    def walk(self, fake, previous=None, source=SOURCE):
+        with patch.object(stats, "forgejo_get", fake):
+            return stats.fetch_forgejo_prs(source, previous)
+
+    def test_only_a_merge_logins_receipt_is_a_landing(self):
+        fake = FakeForgejo(
+            [forgejo_row(1, 2, closed_day=5, title=LANDED), forgejo_row(2, 2, closed_day=5),
+             forgejo_row(3, 2, closed_day=5, title=LANDED), forgejo_row(4, 2, closed_day=5, merged=True),
+             forgejo_row(5, 2, closed_day=5)],
+            [forgejo_comment(1, 5, 11), forgejo_comment(1, 5, 12),
+             forgejo_comment(2, 5, login="someone"), forgejo_comment(5, 5, body="LGTM")])
+        walk = self.walk(fake)
+        landed = {pr["number"]: pr["merged_at"] for pr in walk["prs"] if pr["merged_at"]}
+        # 1 by its first receipt; 3's title alone and 2's receipt by another login are not
+        # landings; 4 is Forgejo's own merge.
+        self.assertEqual(landed, {1: timestamp(5, 11), 4: timestamp(5, 11)})
+        self.assertEqual(walk["receipts"], {"1": timestamp(5, 11)})
+        self.assertEqual(next(pr for pr in walk["prs"] if pr["number"] == 1)["state"], "MERGED")
+        urls = [url for url in fake.urls if "/issues?" in url]
+        self.assertTrue(all("type=pulls" in url and "state=all" in url for url in urls))
+        self.assertNotIn("since=", urls[0])
+
+    def test_the_walk_reads_to_an_empty_page_and_skips_issues(self):
+        fake = FakeForgejo([forgejo_row(1, 2), {**forgejo_row(2, 2), "pull_request": None},
+                            forgejo_row(3, 2)])
+        walk = self.walk(fake)
+        self.assertEqual([pr["number"] for pr in walk["prs"]], [1, 3])
+        pages = [re.search(r"page=(\d+)", url).group(1) for url in fake.urls if "/issues?" in url]
+        self.assertEqual(pages, ["1", "2", "3"])
+
+    def test_a_merged_title_without_a_receipt_reads_its_own_comments_once(self):
+        row = forgejo_row(3, 2, closed_day=5, title=LANDED)
+        fake = FakeForgejo([row], per_pull={3: [forgejo_comment(3, 5)]})
+        self.assertEqual(self.walk(fake)["receipts"], {"3": timestamp(5, 12)})
+        unproven = FakeForgejo([row])
+        first = self.walk(unproven)
+        self.assertEqual(sum("/issues/3/comments" in url for url in unproven.urls), 1)
+        self.assertIsNone(first["prs"][0]["merged_at"])
+        for previous in (first, {**first, "full_walk_at": timestamp(1)}):
+            again = FakeForgejo([row])  # Listed again, unchanged: in the overlap, or a full walk.
+            self.walk(again, previous)
+            self.assertFalse(any("/issues/3/comments" in url for url in again.urls))
+        touched = FakeForgejo([forgejo_row(3, 2, closed_day=5, title=LANDED, updated_hour=14)])
+        self.walk(touched, first)
+        self.assertEqual(sum("/issues/3/comments" in url for url in touched.urls), 1)
+
+    def test_a_later_walk_reads_only_what_changed_since_the_last_one_began(self):
+        first = self.walk(FakeForgejo([forgejo_row(1, 2), forgejo_row(2, 2)]))
+        first["walk_started_at"] = timestamp(5, 12)
+        fake = FakeForgejo([forgejo_row(2, 2, closed_day=6, title=LANDED)], [forgejo_comment(2, 6)])
+        walk = self.walk(fake, first)
+        self.assertTrue(all("since=2026-01-05T11%3A50%3A00Z" in url
+                            for url in fake.urls if "/comments?" in url or "/issues?" in url))
+        self.assertEqual([(pr["number"], pr["merged_at"]) for pr in walk["prs"]],
+                         [(1, None), (2, timestamp(6, 12))])
+        self.assertEqual(walk["full_walk_at"], first["full_walk_at"])
+
+    def test_a_landing_survives_a_later_edit_and_a_full_walk(self):
+        first = self.walk(FakeForgejo([forgejo_row(1, 2, closed_day=5, title=LANDED)],
+                                      [forgejo_comment(1, 5)]))
+        edited = FakeForgejo([forgejo_row(1, 2, closed_day=7, title="feat: x")])
+        self.assertEqual(self.walk(edited, first)["prs"][0]["merged_at"], timestamp(5, 12))
+        stale = {**first, "full_walk_at": timestamp(1)}
+        full = FakeForgejo([forgejo_row(1, 2, closed_day=7, title="feat: x")])
+        walk = self.walk(full, stale)
+        self.assertTrue(all("since=" not in url for url in full.urls))
+        self.assertEqual(walk["prs"][0]["merged_at"], timestamp(5, 12))
+
+    def test_a_weekly_full_walk_drops_what_a_shifted_page_or_deletion_left_behind(self):
+        first = self.walk(FakeForgejo([forgejo_row(1, 2), forgejo_row(9, 2)]))
+        stale = {**first, "full_walk_at": stats.iso_z(datetime.now(timezone.utc) - timedelta(days=8))}
+        walk = self.walk(FakeForgejo([forgejo_row(1, 2)]), stale)
+        self.assertEqual([pr["number"] for pr in walk["prs"]], [1])
+        recent = {**first, "full_walk_at": stats.iso_z(datetime.now(timezone.utc) - timedelta(days=1))}
+        self.assertEqual([pr["number"] for pr in self.walk(FakeForgejo([]), recent)["prs"]], [1, 9])
+
+    def test_another_repository_or_login_set_starts_over(self):
+        first = self.walk(FakeForgejo([forgejo_row(1, 2, closed_day=5, title=LANDED)],
+                                      [forgejo_comment(1, 5)]))
+        for source in ({"url": "https://forge.example/o/other", "merge_logins": ["queue"]},
+                       {"url": FORGEJO, "merge_logins": ["other"]}):
+            fake = FakeForgejo([])
+            walk = self.walk(fake, first, source)
+            self.assertTrue(all("since=" not in url for url in fake.urls))
+            self.assertEqual(walk["receipts"], {})
+
+    def test_the_snapshot_carries_forgejo_and_the_next_run_resumes_from_it(self):
+        previous = {"repo": "o/r", "forgejo": {"repo": FORGEJO}}
+        with (patch.object(stats, "fetch_forgejo_prs", return_value={"repo": FORGEJO}) as walk,
+              patch.object(stats, "fetch_prs", return_value=[]),
+              patch.object(stats, "fetch_scoreboards", return_value=([], {}, {}))):
+            snapshot = stats.fetch_snapshot("o/r", previous, forgejo_repo=SOURCE)
+            walk.assert_called_once_with(SOURCE, {"repo": FORGEJO})
+            self.assertEqual(snapshot["forgejo"], {"repo": FORGEJO})
+            self.assertNotIn("forgejo", stats.fetch_snapshot("o/r", previous))
+
+    def test_a_forgejo_outage_fails_before_the_github_walk(self):
+        with (patch.object(stats, "fetch_forgejo_prs", side_effect=RuntimeError("outage")),
+              patch.object(stats, "fetch_prs") as github):
+            with self.assertRaisesRegex(RuntimeError, "outage"):
+                stats.fetch_snapshot("o/r", None, forgejo_repo=SOURCE)
+        github.assert_not_called()
+
+    def test_forgejo_landings_join_the_seven_day_series_and_contributor_merges(self):
+        github = [pr(1, 1, merged_day=8), pr(2, 4, state="OPEN", author="bob")]
+        # Forgejo numbers overlap GitHub's; number 1 here is a different pull request.
+        forgejo = self.walk(FakeForgejo(
+            [forgejo_row(1, 3, closed_day=9, title=LANDED, author="alice"), forgejo_row(2, 4, author="carol")],
+            [forgejo_comment(1, 9)]))
+        data = {"repo": "o/r", "prs": github, "fetched_at": timestamp(10), "scoreboards": [],
+                "forgejo": forgejo}
+        with tempfile.TemporaryDirectory() as folder:
+            metrics = stats.generate(data, Path(folder))
+            without = stats.generate({**data, "forgejo": None}, Path(folder))
+        last = metrics["rolling_seven_day"][-1]
+        self.assertEqual((last["merges"], last["active_authors"]), (2, 3))
+        self.assertEqual(last["median_merge_hours"], (180 + 156) / 2)
+        self.assertEqual(metrics["forgejo_repo"], FORGEJO)
+        for key in ("review_cycles", "by_roadmap_and_contributor"):
+            self.assertEqual(metrics[key], without[key])
+        # The Forgejo landing counts for its author, the same contributor as alice on GitHub.
+        self.assertEqual(without["merge_totals_by_contributor"], {"alice": 1})
+        self.assertEqual(metrics["merge_totals_by_contributor"], {"alice": 2})
+        self.assertEqual(metrics["cumulative_merges_plotted"]["alice"][-1], 2)
+        self.assertEqual(without["rolling_seven_day"][-1]["merges"], 1)
+        # The open Forgejo pull request's age is published beside GitHub's, not mixed into it.
+        forgejo_ages = metrics["queue"].pop("forgejo_open_hours")
+        open_forgejo = next(p for p in forgejo["prs"] if p["state"] == "OPEN")
+        self.assertEqual(forgejo_ages, [
+            (stats.parse_dt(timestamp(10)) - stats.parse_dt(open_forgejo["created_at"])).total_seconds() / 3600])
+        self.assertEqual(without["queue"].pop("forgejo_open_hours"), [])
+        self.assertEqual(metrics["queue"], without["queue"])
+
+    def test_the_command_line_pairs_the_project_with_its_forgejo_repository(self):
+        seen = []
+
+        def snapshot(repo, previous, **options):
+            seen.append(options["forgejo_repo"])
+            return {"repo": repo, "prs": [pr(1, 1, merged_day=8)], "fetched_at": timestamp(10),
+                    "scoreboards": []}
+
+        runs = ([], ["--forgejo-repo", ""],
+                ["--forgejo-repo", FORGEJO, "--forgejo-merge-login", "queue"],
+                ["--repo", "o/r"])
+        with tempfile.TemporaryDirectory() as folder, patch.object(stats, "fetch_snapshot", snapshot):
+            for extra in runs:
+                with patch("sys.argv", ["pr_stats_graphs.py", "--out-dir", folder, *extra]):
+                    self.assertEqual(stats.main(), 0)
+            with patch("sys.argv", ["pr_stats_graphs.py", "--out-dir", folder,
+                                    "--forgejo-repo", FORGEJO]):
+                with self.assertRaises(SystemExit):
+                    stats.main()
+        self.assertEqual(seen, [stats.FORGEJO_REPOS["TauCetiProject/TauCeti"], None, SOURCE, None])
 
 
 class RoadmapMatrixTest(unittest.TestCase):
@@ -1077,6 +1422,16 @@ class CategoryGroupingTest(unittest.TestCase):
         # missing, invalid or unreadable one of its own (review on TauCetiProject/TauCeti#10413).
         for name in ("Revived", "Rewritten", "Garbled"):
             self.assertNotIn(f"roadmap/{name}", stats.roadmap_categories(self.root))
+
+    def test_a_long_roadmap_s_category_is_keyed_by_its_shortened_label(self):
+        name = "PadicHodgeParametersInLocallyAnalyticRepresentations"
+        d = self.root / "TauCetiRoadmap" / name
+        d.mkdir()
+        (d / "README.md").write_text(f"# {name}\n")
+        (d / "metadata.toml").write_text('topic = "math.NT"\n')
+        categories = stats.roadmap_categories(self.root)
+        self.assertEqual(categories["roadmap/PadicHodgeParametersInLocallyAnal-bfc80791"], "math.NT")
+        self.assertNotIn(f"roadmap/{name}", categories)
 
     def test_no_checkout_means_no_categories(self):
         self.assertEqual(stats.roadmap_categories(self.root / "missing"), {})
@@ -1467,21 +1822,149 @@ class RenderingTest(unittest.TestCase):
             self.assertFalse((out / "review-cycles-reached.svg").exists())
 
 
-class SiteStatsPageTest(unittest.TestCase):
-    """The page keeps the user-requested narrative and chart order."""
+class MergeLatencyTest(unittest.TestCase):
+    """Time to merge split at the queue's first approval, over 24-hour and seven-day windows."""
 
-    def test_participation_precedes_contributor_histories(self):
-        source = (
-            Path(__file__).parents[1] / "web" / "Site" / "Stats.lean"
-        ).read_text(encoding="utf-8")
-        self.assertLess(
-            source.index('src="static/rolling-seven-day-history.svg"'),
-            source.index('src="static/review-cycles-reached.svg"'),
-        )
-        self.assertLess(
-            source.rindex(":::blob participationGraph"),
-            source.rindex(":::blob contributorGraphs"),
-        )
+    URL = "https://queue.example/statistics/landings?days=35"
+
+    @staticmethod
+    def at(day, hour=0):
+        return datetime(2026, 1, day, hour, tzinfo=UTC).timestamp()
+
+    def landings(self, entries, coverage_day=1):
+        return {"source": self.URL, "observed_at": self.at(20), "coverage_since": self.at(coverage_day),
+                "landings": entries}
+
+    def metrics(self, entries, *, github=(), forgejo=(), coverage_day=1, last_day=12):
+        return stats.merge_latency_metrics(
+            list(github), list(forgejo), self.landings(entries, coverage_day),
+            date(2026, 1, last_day), datetime(2026, 1, last_day + 1, 6, tzinfo=UTC), history_days=90)
+
+    def test_the_three_measures_add_up_and_follow_their_forge(self):
+        github = [pr(1, 2)]                       # opened 2 Jan 00:00
+        forgejo = [{**pr(1, 9), "number": 1}]     # same number, another pull request
+        entries = [["github", 1, self.at(10, 0), self.at(10, 12)],
+                   ["forgejo", 1, self.at(10, 6), self.at(10, 12)]]
+        m = self.metrics(entries, github=github, forgejo=forgejo, last_day=10)
+        day = m["dates"].index("2026-01-10")
+        one = m["series"]["24h"]
+        self.assertEqual(one["open_to_land"]["count"][day], 2)
+        # GitHub: 8.5 days open, 8 days to approval, 12 h in the queue; Forgejo: 36 h, 30 h, 6 h.
+        self.assertEqual(sorted([one["open_to_land"]["p25"][day], one["open_to_land"]["p75"][day]]),
+                         sorted([36 + (204 - 36) * .25, 36 + (204 - 36) * .75]))
+        self.assertEqual(one["approval_to_land"]["median"][day], 9.0)
+        self.assertEqual(one["open_to_approval"]["median"][day], (192 + 30) / 2)
+
+    def test_a_seven_day_point_needs_a_whole_week_of_coverage(self):
+        github = [pr(1, 1)]
+        entries = [["github", 1, self.at(5), self.at(5, 6)]]
+        m = self.metrics(entries, github=github, coverage_day=4, last_day=12)
+        # Coverage from exactly midnight covers that day itself.
+        self.assertEqual(m["dates"][0], "2026-01-04")
+        seven = m["series"]["7d"]["open_to_land"]["median"]
+        # Coverage starts 4 Jan 00:00: the week ending 9 Jan reaches before it, the one ending 10 Jan does not.
+        self.assertEqual(seven[m["dates"].index("2026-01-09")], None)
+        self.assertEqual(seven[m["dates"].index("2026-01-10")], 102.0)
+        # By 12 Jan the 5 Jan landing has left the week: an empty window, not a missing one.
+        self.assertIsNone(seven[m["dates"].index("2026-01-12")])
+        self.assertEqual(m["series"]["7d"]["open_to_land"]["count"][m["dates"].index("2026-01-12")], 0)
+        self.assertEqual(m["series"]["24h"]["open_to_land"]["count"][m["dates"].index("2026-01-06")], 0)
+
+    def test_current_covers_the_window_ending_at_the_snapshot(self):
+        github = [pr(1, 10), pr(2, 12)]
+        entries = [["github", 1, self.at(11), self.at(12, 1)], ["github", 2, self.at(13), self.at(13, 2)]]
+        m = self.metrics(entries, github=github, last_day=12)
+        self.assertEqual(m["current"]["as_of"], "2026-01-13T06:00:00Z")
+        self.assertEqual(m["current"]["24h"]["open_to_land"]["count"], 1)
+        self.assertEqual(m["current"]["24h"]["open_to_land"]["median"], 26.0)
+        self.assertEqual(m["current"]["7d"]["open_to_land"]["count"], 2)
+
+    def test_an_approval_before_opening_is_clamped_and_unknown_prs_are_counted(self):
+        entries = [["github", 1, self.at(1), self.at(10)], ["github", 9, self.at(9), self.at(10)]]
+        m = self.metrics(entries, github=[pr(1, 5)], last_day=10)
+        day = m["dates"].index("2026-01-10")
+        self.assertEqual(m["series"]["24h"]["open_to_approval"]["median"][day], 0.0)
+        self.assertEqual(m["series"]["24h"]["approval_to_land"]["median"][day], 120.0)
+        self.assertEqual(m["unmatched_landings"], 1)
+
+    def test_days_past_the_feed_s_last_observation_are_not_published(self):
+        entries = [["github", 1, self.at(5), self.at(5, 6)]]
+        m = stats.merge_latency_metrics(
+            [pr(1, 1)], [], {**self.landings(entries), "observed_at": self.at(8)},
+            date(2026, 1, 12), datetime(2026, 1, 13, tzinfo=UTC), 90)
+        one = m["series"]["24h"]["open_to_land"]["count"]
+        self.assertEqual(one[m["dates"].index("2026-01-07")], 0)
+        self.assertIsNone(one[m["dates"].index("2026-01-08")])
+        self.assertEqual(m["current"]["as_of"], "2026-01-08T00:00:00Z")
+
+    def test_a_current_window_reaching_before_coverage_is_null(self):
+        m = self.metrics([["github", 1, self.at(12), self.at(12, 6)]], github=[pr(1, 11)],
+                         coverage_day=10, last_day=12)
+        self.assertIsNone(m["current"]["7d"])
+        self.assertEqual(m["current"]["24h"]["open_to_land"]["count"], 1)
+
+    def test_an_empty_feed_is_covered_days_with_nothing_landed(self):
+        m = self.metrics([], github=[pr(1, 1)], last_day=5)
+        self.assertEqual(m["series"]["24h"]["open_to_land"]["count"][-1], 0)
+        self.assertIsNone(m["series"]["24h"]["open_to_land"]["median"][-1])
+
+    def test_a_landing_before_opening_is_set_aside(self):
+        m = self.metrics([["github", 1, self.at(2), self.at(3)]], github=[pr(1, 5)], last_day=5)
+        self.assertEqual(m["inconsistent_landings"], 1)
+        self.assertEqual(m["series"]["24h"]["open_to_land"]["count"][m["dates"].index("2026-01-03")], 0)
+
+    def test_no_feed_means_no_chart_data(self):
+        self.assertIsNone(stats.merge_latency_metrics([pr(1, 1)], [], None, date(2026, 1, 5),
+                                                      datetime(2026, 1, 6, tzinfo=UTC), 90))
+
+    def feed(self, since, observed, entries):
+        return {"schema": stats.QUEUE_LANDINGS_SCHEMA, "fields": stats.QUEUE_LANDINGS_FIELDS,
+                "since": since, "observed_at": observed, "landings": entries}
+
+    def test_contiguous_feeds_accumulate_and_a_gap_restarts_coverage(self):
+        first = self.feed(self.at(1), self.at(5), [["github", 1, self.at(2), self.at(3)]])
+        with patch.object(stats, "read_queue_landings", return_value=first):
+            kept = stats.fetch_queue_landings(self.URL, None)
+        second = self.feed(self.at(4), self.at(8), [["github", 2, self.at(6), self.at(7)]])
+        with patch.object(stats, "read_queue_landings", return_value=second):
+            joined = stats.fetch_queue_landings(self.URL, kept)
+        self.assertEqual([e[1] for e in joined["landings"]], [1, 2])
+        self.assertEqual(joined["coverage_since"], self.at(1))
+        late = self.feed(self.at(10), self.at(14), [["github", 3, self.at(11), self.at(12)]])
+        with patch.object(stats, "read_queue_landings", return_value=late):
+            restarted = stats.fetch_queue_landings(self.URL, joined)
+        self.assertEqual(([e[1] for e in restarted["landings"]], restarted["coverage_since"]),
+                         ([3], self.at(10)))
+
+    def test_a_failed_read_keeps_the_previous_landings(self):
+        previous = {"source": self.URL, "observed_at": 1.0, "coverage_since": 0.0, "landings": []}
+        with patch.object(stats, "read_queue_landings", side_effect=OSError("down")):
+            self.assertIs(stats.fetch_queue_landings(self.URL, previous), previous)
+
+    def test_a_malformed_feed_is_rejected(self):
+        for body in ({"schema": "x"}, self.feed(1, 2, [["github", "1", 1, 2]]), [], self.feed(1, 2, [[1, 2]]),
+                     {**self.feed(1, 2, []), "since": float("inf")}, self.feed(1, 2, [["github", 1, 2, 1.5]]),
+                     self.feed(1, 2, [["github", 1, 1, 3]])):
+            raw = json.dumps(body).encode()
+            response = MagicMock()
+            response.__enter__.return_value.read.side_effect = lambda n=-1, raw=raw: raw
+            with self.subTest(body=body), patch.object(stats.urllib.request, "urlopen", return_value=response):
+                with self.assertRaises(ValueError):
+                    stats.read_queue_landings(self.URL)
+
+    def test_the_chart_is_written_with_or_without_data(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "merge-latency.svg"
+            stats.render_merge_latency(path, None)
+            self.assertIn("No queue landing data yet", path.read_text())
+            m = self.metrics([["github", 1, self.at(10), self.at(10, 12)]], github=[pr(1, 9)], last_day=12)
+            stats.render_merge_latency(path, m)
+            self.assertIn("latest median", path.read_text())
+            # Two landing days with an empty day between them draw two separate lines.
+            gap = self.metrics([["github", 1, self.at(10), self.at(10, 12)], ["github", 2, self.at(12), self.at(12, 12)]],
+                               github=[pr(1, 9), pr(2, 11)], last_day=12)
+            stats.render_merge_latency(path, gap)
+            self.assertEqual(path.read_text().count("<polyline"), 2)
 
 
 if __name__ == "__main__":

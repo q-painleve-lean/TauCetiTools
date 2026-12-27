@@ -11,6 +11,10 @@ that the PR's head, base, lifecycle and hold state have not changed before
 reporting readiness. The gate selects the newest completed current-head review,
 requires every configured rubric, handles legacy scoreboard tables,
 and enforces build, scope, allowed paths and pin-validation rules.
+It counts only scoreboards posted by the project's signers (`signers` under `[review]`
+in `tauceti.toml`). Where those are a team, the token needs organization Members: read
+to list it; a job that keeps another token for its reads passes one with that
+permission as `TAUCETI_SIGNERS_TOKEN`.
 Drafts, held PRs and stacked bases are reported separately.
 
 | Label | Meaning |
@@ -19,7 +23,7 @@ Drafts, held PRs and stacked bases are reported separately.
 | `ci-failed` | The build failed |
 | `merge-check-failed` | A scope or pin-validation check failed |
 | `awaiting-review` | Current-head reviews are absent or incomplete |
-| `awaiting-author` | A current review requests changes or the PR conflicts |
+| `awaiting-author` | A current review requests changes or the PR conflicts (unless the merge queue holds it) |
 | `needs-human-review` | Approved changes include human-owned files |
 | `awaiting-dependency` | The PR targets a stacked branch rather than main |
 | `on-hold` | The PR is a draft or has an explicit hold label |
@@ -57,7 +61,7 @@ recovery trigger and manual dispatch can resume work without a new PR event.
 
 With `--prioritize-self-tested`, a paginated GraphQL inventory finds labelled heads
 whose PR-specific acceptance status is missing before any workflow-history scan.
-The normal pinned assessment still checks the live label, author membership,
+The normal pinned assessment still checks the live label,
 changed paths and current head. Each batch assesses at most 100 priority requests;
 untouched requests precede retries so a failing PR cannot monopolize the queue.
 Unfinished assertions are checkpointed with their head, first observation and last
@@ -66,7 +70,12 @@ age is a lower bound on request latency, not the PR's update age. A failed read 
 quota hold reports retained, unverified inventory rather than a zero backlog.
 
 `--budget-seconds` stops new assessments before the workflow's token expires;
-the existing checkpoint retains the remaining work. Scheduled sweeps use
+the existing checkpoint retains the remaining work. With shared evidence, a batch
+also stops starting background rechecks (PRs dirtied only by a main move, an
+expired decision or the rotating repair) `--background-seconds` after its PRs
+with their own activity are done (default `BACKGROUND_SECONDS` in `batch.py`,
+180), so the next batch, and the next fresh label, comes sooner; the retained
+background work resumes there. Scheduled sweeps use
 `--all-open`, which resumes their complete PR inventory without rereading workflow
 history or restarting the completed prefix. A resumed sweep finishes its captured
 inventory; the next fresh sweep also includes PRs opened in the meantime.
@@ -164,7 +173,15 @@ Two ordering decisions carry the weight:
 A PR carrying a hold label (`keep`/`hold`/`wip`/`human`/`do-not-close`/`blocked`)
 is left entirely alone rather than labelled-but-silent:
 the label means "the author has been told", so labelling without commenting would
-leave the conflict silent for good once the hold came off. Only open PRs are read,
+leave the conflict silent for good once the hold came off.
+
+A merge queue member (`bors-staging`) is left alone in the same way, and its
+conflict does not make it `awaiting-author`: the queue lands the head it accepted
+and resolves conflicts with `main` itself, so a push from the author would not land.
+If the queue hands the PR back, it removes `bors-staging`, and the next run
+announces the conflict.
+
+Only open PRs are read,
 so a PR closed while labelled keeps the label — accurate, but it means that
 episode has no closing event in the timeline.
 

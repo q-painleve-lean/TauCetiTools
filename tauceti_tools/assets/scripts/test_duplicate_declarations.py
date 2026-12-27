@@ -159,6 +159,58 @@ class DuplicateDeclarationsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("phase audit-import", result.stdout)
 
+    def test_packed_functional_induction_auxiliaries_are_allowed(self):
+        # A well-founded definition with several arguments is packed into `f._unary`. Since
+        # v4.38 Lean realizes `f._unary.induct` alongside the reserved `f.induct` in every
+        # module that uses `f.induct`.
+        base = ("module\n@[expose] public def f (a b : Nat) : Nat :=\n"
+                "  if h : a = 0 then b else f (a - 1) (b + 1)\n"
+                "termination_by a\ndecreasing_by omega\n")
+        uses = ("public theorem {} (a b : Nat) : 0 ≤ f a b := by\n"
+                "  induction a, b using f.induct <;> omega\n")
+        result = self.fixture({
+            "TauCeti.Base": base,
+            "TauCeti.A": "module\npublic import TauCeti.Base\n" + uses.format("usesA"),
+            "TauCeti.B": "module\npublic import TauCeti.Base\n" + uses.format("usesB"),
+        })
+        # The metadata scan accepts them; the fixture's full audit covers the import checker.
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("phase audit-import", result.stdout)
+
+    def test_constructor_injectivity_and_sparse_cases_equations_are_allowed(self):
+        # Since v4.38 Lean realizes `C.hinj` and `<sparse casesOn>.else_eq` in every module that
+        # needs them (`simp [g]` over a match with a wildcard needs `g._sparseCasesOn_1.else_eq`).
+        uses = ("public theorem {0} (t : T) (h : t ≠ .a) : g t = 0 := by cases t <;> simp_all [g]\n"
+                "public theorem {0}Inj : True := by have := @P.mk.hinj; trivial\n")
+        result = self.fixture({
+            "TauCeti.Base": "module\npublic inductive T where | a | b | c | d\n"
+                            "@[expose] public def g : T → Nat | .a => 1 | _ => 0\n"
+                            "public structure P where\n  x : Nat\n  y : Nat\n",
+            "TauCeti.A": "module\npublic import TauCeti.Base\n" + uses.format("usesA"),
+            "TauCeti.B": "module\npublic import TauCeti.Base\n" + uses.format("usesB"),
+        })
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("phase audit-import", result.stdout)
+
+    def test_user_hinj_theorem_on_a_non_constructor_is_not_exempt(self):
+        # Lean reserves `C.hinj` only for constructors, so this is a user declaration.
+        self.assert_collision(self.fixture({
+            "TauCeti.Base": "module\npublic structure P where\n  x : Nat\n  y : Nat\n",
+            "TauCeti.A": "module\npublic import TauCeti.Base\n"
+                         "public theorem P.hinj : True := True.intro\n",
+            "TauCeti.B": "module\npublic import TauCeti.Base\n"
+                         "public theorem P.hinj : True := True.intro\n",
+        }), "P.hinj")
+
+    def test_user_theorem_named_like_a_packed_induction_auxiliary_is_not_exempt(self):
+        self.assert_collision(self.fixture({
+            "TauCeti.Base": "module\n@[expose] public def f (a b : Nat) : Nat :=\n"
+                            "  if h : a = 0 then b else f (a - 1) (b + 1)\n"
+                            "termination_by a\ndecreasing_by omega\n",
+            "TauCeti.A": "module\npublic theorem f._unary.induct : True := True.intro\n",
+            "TauCeti.B": "module\npublic theorem f._unary.induct : True := True.intro\n",
+        }), "f._unary.induct")
+
     def test_user_theorem_named_like_a_match_congruence_equation_is_not_exempt(self):
         self.assert_collision(self.fixture({
             "TauCeti.A": "module\npublic theorem g.match_1.congr_eq_1 : True := True.intro\n",
@@ -303,9 +355,11 @@ class DuplicateDeclarationsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         lines = [line for line in result.stderr.splitlines()
                  if line.startswith("duplicate-declarations: ")]
+        # The driver names the two modules in the order its directory listing met them.
         for name in ("Clash", "Hidden"):
-            self.assertIn(f"duplicate-declarations: {name} is declared in both TauCeti.A and TauCeti.B",
-                          lines)
+            both = f"duplicate-declarations: {name} is declared in both "
+            self.assertTrue({both + "TauCeti.A and TauCeti.B", both + "TauCeti.B and TauCeti.A"}
+                            & set(lines), lines)
 
     def test_dependency_only_collision_is_out_of_scope(self):
         result = self.fixture({
@@ -536,6 +590,47 @@ class DuplicateDeclarationsTest(unittest.TestCase):
                      "private theorem bad : False := hidden\n"):
             with self.subTest(body=body):
                 self.fixture({"TauCeti.Orphan": body}, full=True, lifetime=True)
+
+    FORWARD_ROLE = (
+        "module\n"
+        "public meta import Lean.Elab.DocString\n"
+        "public meta import Lean.Elab.DocString.Builtin\n"
+        "public section\n"
+        "open Lean Elab Doc\n"
+        "/-- A reference to a declaration later in the current module. -/\n"
+        "@[doc_role]\n"
+        "meta def forward (xs : TSyntaxArray ``Lean.Doc.Parser.inline) :\n"
+        "    DocM (Inline ElabInline) := do\n"
+        "  Lean.Doc.name none (.import #[← getMainModule]) xs\n"
+    )
+
+    def forward_fixture(self, module_doc, decl_doc):
+        return self.fixture({
+            "Roles": self.FORWARD_ROLE,
+            "TauCeti.A": (
+                "module\nimport Roles\nset_option doc.verso true\n"
+                f"/-!\n{module_doc}\n-/\n"
+                f"/-- {decl_doc} -/\npublic def foo : Nat := 1\n"
+                "/-- Later. -/\npublic def bar : Nat := 2\n"
+            ),
+        }, full=True)
+
+    def test_forward_docstring_references_resolve(self):
+        result = self.forward_fixture("See {forward}`foo`.", "See {forward}`bar`.")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("doc-references: resolved 2 deferred docstring references", result.stdout)
+
+    def test_unresolved_forward_docstring_references_fail(self):
+        # Every unresolved reference is reported, with its site, after the other checks ran.
+        result = self.forward_fixture("See {forward}`fooo`.", "See {forward}`baz`.")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("axioms: audited", result.stdout)
+        self.assertIn("TauCeti/A.lean:4: error: in module docstring #1 ({forward}`fooo`): "
+                      "Unknown constant `fooo`", result.stderr)
+        self.assertIn("TauCeti/A.lean:7: error: in the docstring of `foo` ({forward}`baz`): "
+                      "Unknown constant `baz`", result.stderr)
+        self.assertIn("doc-references: 2 of 2 deferred docstring references do not resolve",
+                      result.stderr)
 
     def test_usage_exit_code(self):
         result = subprocess.run([self.native, "--bogus"], text=True, capture_output=True)

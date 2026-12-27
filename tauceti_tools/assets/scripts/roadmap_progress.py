@@ -81,6 +81,8 @@ import sys
 
 from arxiv_categories import ARXIV_MATH, read_topic
 
+from tauceti_tools.roadmap_labels import label_key
+
 AREAS_DIR = "TauCetiRoadmap"
 COMPLETED_DIR = "Completed"
 UNSORTED = "Unsorted"
@@ -180,6 +182,30 @@ def sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+# A roadmap README may carry section tags: a permanent name for a section or a layer, written as an
+# anchor `<a id="TAG"></a>` glued to the end of its heading, or right after a bold label. A tag is six
+# characters: a digit from 2 to 9, then five of `23456789bcdfghjkmnpqrstvwxz`, at least one of them a
+# letter, so that no number is a tag. The roadmap repository assigns and checks them, and its rule
+# for every other reader is this script's too: a README is hashed and its headings are read with
+# the tags taken out. TauCetiProgress, which writes the `readme_sha` this script compares, strips
+# them the same way.
+_SECTION_TAG_RE = re.compile(
+    r'<a id="[2-9](?=[2-9]{0,4}[bcdfghjkmnpqrstvwxz])[2-9bcdfghjkmnpqrstvwxz]{5}"></a>')
+
+
+def strip_tags(text: str) -> str:
+    """The README without its section tags: the anchors of the tag syntax and nothing else. No line
+    is added or removed, and a README that carries none is returned as it is."""
+    return _SECTION_TAG_RE.sub("", text)
+
+
+def readme_sha(readme: str) -> str:
+    """The hash that binds an assessment to the README it was made against: SHA-256 of the README
+    with its section tags taken out. A tag is no requirement, so tagging a README, or moving a tag
+    with its section, leaves the hash as it was."""
+    return sha256(strip_tags(readme))
+
+
 def layer_headings_with_lines(readme: str) -> list[tuple[str, int]]:
     """The layer titles of a roadmap with their 1-based line numbers, in README order, trailing
     parentheticals dropped.
@@ -189,7 +215,11 @@ def layer_headings_with_lines(readme: str) -> list[tuple[str, int]]:
     count only in a roadmap that names its layers that way throughout, and bold bullets only
     when there are no layer headings at all. A heading whose id has already appeared, such as a
     bare `### Part A` under the worked examples, is a later mention of that layer, not another one.
+    Section tags are taken out first (`strip_tags`), so a tagged heading gives the title of the
+    heading without its tag, on the same line.
     """
+    readme = strip_tags(readme)
+
     def scan(rx):
         return [(m.group(1), readme.count("\n", 0, m.start()) + 1) for m in rx.finditer(readme)]
     found = scan(_WORD_HEADING_RE) or scan(_SHORT_HEADING_RE) or scan(_BULLET_RE)
@@ -450,7 +480,7 @@ def read_roadmap(dirpath: pathlib.Path, base: str, transitional: dict, parent: s
     readme = dirpath / "README.md"
     if not readme.is_file():
         return None
-    text = readme.read_text(encoding="utf-8")
+    text = strip_tags(readme.read_text(encoding="utf-8"))   # the README as every reader takes it
     title = next((l[2:].strip() for l in text.splitlines() if l.startswith("# ")), dirpath.name)
     title = re.sub(r"^Roadmap:\s*", "", title)
     name = dirpath.name
@@ -467,7 +497,7 @@ def read_roadmap(dirpath: pathlib.Path, base: str, transitional: dict, parent: s
         "parent_id": parent_id,
         "completed": base == COMPLETED_DIR,
         "readme": f"{rel}/README.md",
-        "readme_sha": sha256(text),
+        "readme_sha": readme_sha(text),
         # A sub-roadmap declares no category of its own; read_roadmaps gives it its parent's.
         "arxiv": None if parent else read_topic(dirpath),
         "layers": layers,
@@ -639,10 +669,17 @@ def fetch_prs(repo: str) -> list[dict]:
     return _normalize(raw)
 
 
-def area_of(pr: dict) -> str | None:
-    """The one roadmap a pull request advances, or None when it has no label or several."""
+def area_of(pr: dict, by_key: dict[str, str] | None = None) -> str | None:
+    """The one roadmap a pull request advances, or None when it has no label or several.
+
+    A roadmap name too long for a GitHub label is labelled by a shortened key
+    (tauceti_tools/roadmap_labels.py); `by_key` maps keys back to names.
+    """
     labs = [l for l in pr["labels"] if l.startswith(AREA_PREFIX) and l not in EXCLUDE]
-    return labs[0][len(AREA_PREFIX):] if len(labs) == 1 else None
+    if len(labs) != 1:
+        return None
+    key = labs[0][len(AREA_PREFIX):]
+    return (by_key or {}).get(key, key)
 
 
 def week_start(d: dt.date) -> dt.date:
@@ -660,6 +697,7 @@ def activity(prs: list[dict], cutoff: dt.datetime, weeks: int = WEEKS, known: se
     and why; a pull request is never assigned to a row by guesswork.
     """
     cutoff = cutoff.astimezone(dt.timezone.utc)
+    by_key = {label_key(name): name for name in known or ()}
     today = cutoff.date()
     recent_from = cutoff - dt.timedelta(days=RECENT_DAYS)
     week0 = week_start(today) - dt.timedelta(weeks=weeks - 1)
@@ -671,7 +709,7 @@ def activity(prs: list[dict], cutoff: dt.datetime, weeks: int = WEEKS, known: se
     for pr in prs:
         if pr.get("open"):
             glob["open"] += 1
-            area = area_of(pr)
+            area = area_of(pr, by_key)
             if area is not None and (known is None or area in known):
                 per[area]["open"] += 1
             continue
@@ -685,7 +723,7 @@ def activity(prs: list[dict], cutoff: dt.datetime, weeks: int = WEEKS, known: se
             glob["weekly"][wi] += 1
         if recent:
             glob["recent"] += 1
-        area = area_of(pr)
+        area = area_of(pr, by_key)
         if area is None:
             n = len([l for l in pr["labels"] if l.startswith(AREA_PREFIX) and l not in EXCLUDE])
             glob["unattributed"]["several_labels" if n > 1 else "no_label"] += 1

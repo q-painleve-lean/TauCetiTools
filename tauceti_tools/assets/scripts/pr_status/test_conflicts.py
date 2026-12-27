@@ -82,6 +82,25 @@ class Reconcile(unittest.TestCase):
         self.assertEqual(conflicts.reconcile(pr(7, True)), "labelled")
         self.assertEqual(self.kinds(), ["comment", "label"])
 
+    def test_a_merge_queue_member_is_not_told_to_rebase(self):
+        # The queue lands the head it accepted and resolves conflicts with the base itself;
+        # a push to a member does not land. When the queue hands the PR back it removes its
+        # label, and the conflict is announced then.
+        self.assertEqual(conflicts.reconcile(pr(7, True, ["bors-staging"])), "queued")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(conflicts.reconcile(pr(7, True)), "labelled")
+        self.assertEqual(self.kinds(), ["comment", "label"])
+
+    def test_a_merge_queue_member_already_told_is_left_alone(self):
+        self.assertEqual(conflicts.reconcile(pr(7, True, ["bors-staging", conflicts.LABEL])),
+                         "unchanged")
+        self.assertEqual(self.calls, [])
+
+    def test_a_merge_queue_member_that_merges_again_loses_the_label(self):
+        self.assertEqual(conflicts.reconcile(pr(7, False, ["bors-staging", conflicts.LABEL])),
+                         "cleared")
+        self.assertEqual(self.kinds(), ["unlabel"])
+
     def test_dry_run_decides_but_writes_nothing(self):
         self.assertEqual(conflicts.reconcile(pr(7, True), dry_run=True), "labelled")
         self.assertEqual(self.calls, [])
@@ -91,26 +110,28 @@ class Unknowns(unittest.TestCase):
     """UNKNOWN must cost the PR it affects, never the rest of the run."""
 
     def setUp(self):
-        self._open = conflicts.open_prs
+        self._by_number, self._open = conflicts.prs_by_number, conflicts.open_prs
+        self.addCleanup(setattr, conflicts, "prs_by_number", self._by_number)
         self.addCleanup(setattr, conflicts, "open_prs", self._open)
+        conflicts.open_prs = lambda: self.fail("must not rescan every open PR")
 
     def test_a_later_round_fills_in_what_the_first_could_not(self):
         rows = [pr(1, None), pr(2, False)]
-        conflicts.open_prs = lambda: [pr(1, True), pr(2, False)]
+        conflicts.prs_by_number = lambda numbers: [pr(1, True), pr(2, False)]
         conflicts.resolve_unknowns(rows, sleep=lambda s: None)
         self.assertEqual([r["conflicting"] for r in rows], [True, False])
 
     def test_a_permanently_unknown_pr_stays_unknown(self):
         rows = [pr(1, None)]
-        conflicts.open_prs = lambda: [pr(1, None)]
+        conflicts.prs_by_number = lambda numbers: [pr(1, None)]
         conflicts.resolve_unknowns(rows, sleep=lambda s: None)
         self.assertIsNone(rows[0]["conflicting"])
 
     def test_a_failed_re_read_keeps_what_is_already_known(self):
-        def boom():
+        def boom(numbers):
             raise RuntimeError("GitHub is down")
         rows = [pr(1, None), pr(2, True)]
-        conflicts.open_prs = boom
+        conflicts.prs_by_number = boom
         conflicts.resolve_unknowns(rows, sleep=lambda s: None)
         self.assertEqual([r["conflicting"] for r in rows], [None, True])
 
@@ -118,13 +139,43 @@ class Unknowns(unittest.TestCase):
         # Pairing fresh mergeability with stale labels is how a PR gets commented
         # on twice.
         rows = [pr(1, None, labels=[])]
-        conflicts.open_prs = lambda: [pr(1, True, labels=[conflicts.LABEL])]
+        conflicts.prs_by_number = lambda numbers: [pr(1, True, labels=[conflicts.LABEL])]
         conflicts.resolve_unknowns(rows, sleep=lambda s: None)
         self.assertEqual(rows[0]["labels"], [conflicts.LABEL])
 
     def test_no_unknowns_costs_no_extra_query(self):
-        conflicts.open_prs = lambda: self.fail("must not re-read when nothing is unknown")
+        conflicts.prs_by_number = lambda numbers: self.fail("must not re-read when nothing is unknown")
         conflicts.resolve_unknowns([pr(1, False)], sleep=lambda s: None)
+
+    def test_only_the_unknown_prs_are_re_read(self):
+        asked = []
+        def read(numbers):
+            asked.append(set(numbers))
+            return [pr(1, True)]
+        conflicts.prs_by_number = read
+        rows = [pr(1, None), pr(2, False), pr(3, None)]
+        conflicts.resolve_unknowns(rows, sleep=lambda s: None)
+        self.assertEqual(asked, [{1, 3}] + [{3}] * (conflicts.UNKNOWN_ROUNDS - 2))
+        self.assertEqual([r["conflicting"] for r in rows], [True, False, None])
+
+    def test_the_re_read_asks_for_each_number_and_skips_prs_no_longer_open(self):
+        calls = []
+        def gh(args):
+            calls.append(args)
+            query = next(a for a in args if a.startswith("query="))
+            nodes = {f"pr{n}": {"number": n, "state": "OPEN", "mergeable": "CONFLICTING",
+                                "baseRefName": "main", "labels": {"nodes": []}}
+                     for n in range(1, 251) if f"pr{n}: pullRequest(number:{n})" in query}
+            nodes.get("pr7", {}).update(state="MERGED")
+            if "pr9" in nodes:
+                nodes["pr9"] = None
+            return conflicts.json.dumps({"data": {"repository": nodes}})
+        self.addCleanup(setattr, conflicts, "_gh", conflicts._gh)
+        conflicts._gh = gh
+        rows = self._by_number(range(1, 251))
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([r["number"] for r in rows], [n for n in range(1, 251) if n not in (7, 9)])
+        self.assertEqual(rows[0], pr(1, True))
 
 
 class EnsureLabel(unittest.TestCase):
@@ -167,6 +218,8 @@ class Sweep(unittest.TestCase):
         self.seen = []
         conflicts.ensure_label = lambda: None
         conflicts.reconcile = lambda p, dry_run=False: self.seen.append(p["number"])
+        self.addCleanup(setattr, conflicts, "prs_by_number", conflicts.prs_by_number)
+        conflicts.prs_by_number = lambda numbers: [p for p in conflicts.open_prs() if p["number"] in numbers]
         self.addCleanup(setattr, conflicts, "open_prs", self._open)
         self.addCleanup(setattr, conflicts, "reconcile", self._reconcile)
         self.addCleanup(setattr, conflicts, "ensure_label", self._ensure)

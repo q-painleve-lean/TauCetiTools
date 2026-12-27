@@ -45,6 +45,8 @@ jobs:
       - run: python -m unittest discover -s tests -p 'test_*.py'
       - run: PYTHONPATH=tauceti_tools/assets/scripts python tauceti_tools/assets/scripts/test_lint_dot_notation.py
       - run: PYTHONPATH=tauceti_tools/assets/scripts python tauceti_tools/assets/scripts/test_claims_access.py
+      - run: PYTHONPATH=tauceti_tools/assets/scripts python tauceti_tools/assets/scripts/test_long_lines.py
+      - run: PYTHONPATH=tauceti_tools/assets/scripts python tauceti_tools/assets/scripts/test_verso_docstrings.py
   axiom-audit:
     runs-on: ${{ vars.FLEET_INFRA_CI == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('{"group":"TauCetiInfra","labels":["self-hosted","linux","x64","tauceti-fleet-infra"]}') || 'ubuntu-24.04' }}
     timeout-minutes: 15
@@ -85,8 +87,32 @@ jobs:
           python tauceti_tools/assets/scripts/test_duplicate_declarations.py
           python -m unittest discover -s tests -p test_local_axioms.py
           python -m unittest discover -s tests -p test_numproj.py
-      - name: Verify bulk restoration and native publication with stock Lake
-        run: python tauceti_tools/assets/scripts/test_bulk_unpack_cache.py --integration
+      - name: Verify that stock Lake restores from the private cache by current sources
+        env:
+          ELAN_TOOLCHAIN: leanprover/lean4:v4.37.0-rc1
+        run: |
+          elan toolchain install "$ELAN_TOOLCHAIN"
+          python tauceti_tools/assets/scripts/test_stock_lake_restore.py --integration
+      - name: Verify that the stack raise lets leantar unpack TauCeti's deepest archive
+        # The stock restoration step above installed this toolchain.
+        # TauCeti.Algebra.Lie.F4.ModularLattice's real archive, through Lake's own invocation at the
+        # default 8 MiB stack: it must fail without the raise every workflow uses, and work with it.
+        env:
+          ELAN_TOOLCHAIN: leanprover/lean4:v4.37.0-rc1
+          LEANTAR_STACK_INTEGRATION: "1"
+        run: |
+          # Only the archive check: this job has no PyYAML for the workflow scan, which runs in `test`.
+          python -m unittest tests.test_leantar_stack.RealArchive -v
+      - name: Verify that base headers are read from a stock Lake cache
+        env:
+          ELAN_TOOLCHAIN: leanprover/lean4:v4.37.0-rc1
+          BASE_HEADERS_INTEGRATION: "1"
+        # The fixture projects pin this toolchain; the stock restoration step above installed it.
+        run: python -m unittest discover -s tests -p test_base_headers.py
+      - name: Verify that damaged built outputs are found and rebuilt with stock Lake
+        env:
+          ELAN_TOOLCHAIN: leanprover/lean4:v4.37.0-rc1
+        run: python tauceti_tools/assets/scripts/test_lake_output_check.py --integration
   # Script unit tests, and Lean, Lake and header fixtures that need a real Mathlib project. TauCeti
   # `main` supplies the project; every script under test is this revision's, materialized over its
   # `scripts/` by setup. tests/project/tauceti/ checks workflows that stay in TauCeti.
@@ -154,6 +180,8 @@ jobs:
           elan toolchain install "$(cat project/lean-toolchain)"
       - name: Import, checkout and Lake publication fixtures
         working-directory: project
+        env:
+          TAUCETI_PUBLISHER_WORKFLOW: ${{ github.workspace }}/tools/.github/workflows/publish-lake-cache.yml
         run: |
           export ELAN_TOOLCHAIN="$(cat lean-toolchain)"
           LEAN="$(elan which lean)"

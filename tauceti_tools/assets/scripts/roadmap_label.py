@@ -18,8 +18,12 @@ A PR gets exactly one label, decided in this order:
 5. One canonical roadmap-file citation, for compatibility with older PR bodies.
 6. `roadmap/Unknown` -- attribution is absent, invalid, or conflicting.
 
-Evidence from steps 3--5 must agree. Area names are read at runtime from active
-and completed roadmaps, and labels are created only when missing (`ensure_label`).
+Evidence from steps 3--5 must agree. Supplier work done for another roadmap
+declares its own area and names the roadmap it unblocks on a standalone
+``Consumer roadmap: <Area>`` line; beside a valid area declaration, markers and
+citations of that consumer do not conflict with it. Area names are read at
+runtime from active and completed roadmaps, and labels are created only when
+missing (`ensure_label`).
 File paths and conventional-commit titles are deliberately not used as roadmap
 evidence.
 
@@ -58,15 +62,13 @@ import time
 from urllib.parse import quote
 
 from github_api import APIError, Deferred, GitHub, history_snapshots, pr_snapshot
+import tauceti_tools.roadmap_labels as roadmap_labels
+from tauceti_tools.roadmap_labels import (NONE_LABEL, UNKNOWN_LABEL, area_label, label_areas,
+                                          label_description)
 
 # --- label namespace -------------------------------------------------------
-
-NONE_LABEL = "roadmap/none"
-UNKNOWN_LABEL = "roadmap/Unknown"
-
-
-def area_label(area: str) -> str:
-    return f"roadmap/{area}"
+# An area name too long for GitHub's 50-character label limit gets a shortened, hashed label;
+# see tauceti_tools/roadmap_labels.py. Every other label is `roadmap/<Area>`.
 
 
 # Colours are cosmetic; kept uniform so the namespace reads as one group.
@@ -144,6 +146,20 @@ def parse_declared_area(body: str, areas: set[str]) -> tuple[bool, str | None]:
     return present, next(iter(values))
 
 
+def parse_consumer_areas(body: str, areas: set[str]) -> set[str]:
+    """Canonical areas named on standalone ``Consumer roadmap: <Area>`` lines.
+
+    Malformed lines, non-canonical names, and examples in fenced code and
+    blockquotes name nothing.
+    """
+    found = set()
+    for line in _body_lines_outside_quotes_and_fences(body):
+        match = re.fullmatch(r"Consumer roadmap:\s*(\S+)\s*", line)
+        if match and match.group(1) in areas:
+            found.add(match.group(1))
+    return found
+
+
 def parse_target_areas(body: str, areas: set[str]) -> set[str]:
     """Canonical roadmap focuses from valid ``tauceti-target:v1`` markers."""
     found = set()
@@ -195,6 +211,7 @@ def classify(title: str, body: str, files: list[str], areas: set[str]) -> str:
     if declared is not None:
         if declared == "none":
             return NONE_LABEL if not indirect else UNKNOWN_LABEL
+        indirect -= parse_consumer_areas(body, areas)
         return area_label(declared) if indirect <= {declared} else UNKNOWN_LABEL
 
     return area_label(next(iter(indirect))) if len(indirect) == 1 else UNKNOWN_LABEL
@@ -272,8 +289,10 @@ def _label_meta(name: str, areas: set[str]) -> tuple[str, str]:
         return NONE_COLOR, "No roadmap association (declared, infrastructure, or pin-only bump)"
     if name == UNKNOWN_LABEL:
         return UNKNOWN_COLOR, "Missing, invalid, conflicting, or unverifiable roadmap association"
-    return AREA_COLOR, "PR declares the {} roadmap as its primary association".format(
-        name[len("roadmap/"):])
+    key = name[len("roadmap/"):]
+    area = key if key in areas else next(
+        (a for a in areas if len(a) > len(key) and area_label(a) == name), key)
+    return AREA_COLOR, label_description(area)
 
 
 NUDGE_MARKER = "<!--roadmap-label:nudge-->"
@@ -326,13 +345,14 @@ MAX_RETRIES = 5
 
 @functools.lru_cache(maxsize=1)
 def policy_key():
-    """Hash the three classifier/client/nudge source files, cached for this process.
+    """Hash the classifier/client/nudge/label-name source files, cached for this process.
 
     Any source-byte change invalidates saved successes and retry budgets.
     """
     root = pathlib.Path(__file__).parent
-    return hashlib.sha256(b"".join((root / name).read_bytes() for name in
-                          ("roadmap_label.py", "github_api.py", "structure_nudge.py"))).hexdigest()
+    sources = [root / name for name in ("roadmap_label.py", "github_api.py", "structure_nudge.py")]
+    sources.append(pathlib.Path(roadmap_labels.__file__))
+    return hashlib.sha256(b"".join(path.read_bytes() for path in sources)).hexdigest()
 
 
 def input_key(info, areas):
@@ -595,6 +615,11 @@ def main(argv: list[str] | None = None) -> int:
     if not areas:
         print("No roadmap areas yet; nothing to label.")
         return 0
+    try:
+        label_areas(areas)
+    except ValueError as error:
+        print(f"Cannot label roadmaps: {error}", file=sys.stderr)
+        return 2
     api = GitHub(max_wait=args.max_wait)
     failed = False
     args._state = None

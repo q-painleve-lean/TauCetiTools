@@ -76,10 +76,10 @@ class FinalizerTests(unittest.TestCase):
                 self.assertEqual(elapsed, 300)
 
     def test_running_publication_has_a_separate_bounded_completion_budget(self):
-        result, elapsed = self.wait([jobs(job("in_progress", None))] * 41)
+        result, elapsed = self.wait([jobs(job("in_progress", None))] * 91)
         self.assertEqual(result[0], "failure")
-        self.assertIn("20m", result[1])
-        self.assertEqual(elapsed, 1200)
+        self.assertIn("45m", result[1])
+        self.assertEqual(elapsed, 2700)
 
     def test_transient_jobs_api_error_after_acquisition_does_not_reset_queue_deadline(self):
         responses = [jobs(job("in_progress", None))] * 11 + [OSError("transient"), jobs(job())]
@@ -164,11 +164,12 @@ class FinalizerTests(unittest.TestCase):
             self.assertEqual(finalizer.terminal_state(env, wait=wait, observe=lambda *_: stale)[0], "failure")
         with patch.object(finalizer.time, "sleep"):
             self.assertEqual(finalizer.terminal_state(env, wait=wait, observe=Mock(side_effect=OSError()))[0], "failure")
-        observe = Mock(side_effect=[OSError(), OSError(), data])
+        # The observation read retries its own transient failures; the finalizer reads it once.
+        observe = Mock(side_effect=[OSError(), data])
         with patch.object(finalizer.time, "sleep") as sleep:
-            self.assertEqual(finalizer.terminal_state(env, wait=wait, observe=observe)[0], "success")
-            self.assertEqual(observe.call_count, 3)
-            self.assertEqual([call.args for call in sleep.call_args_list], [(5,), (10,)])
+            self.assertEqual(finalizer.terminal_state(env, wait=wait, observe=observe)[0], "failure")
+            self.assertEqual(observe.call_count, 1)
+            sleep.assert_not_called()
 
     def test_status_uses_exact_sha_and_retries_boundedly(self):
         for state in ["success", "failure"]:
@@ -287,7 +288,12 @@ class WorkflowBoundaryTests(unittest.TestCase):
         self.assertEqual(checkouts[1]["ref"], "${{ github.workflow_sha }}")
         self.assertTrue(all(c["persist-credentials"] is False for c in checkouts))
         holders = [step["name"] for step in steps if "secrets.LAKE_CACHE_KEY" in str(step)]
-        self.assertEqual(holders, ["Publish the staged Lake cache"])
+        # TauCetiTools' publisher also holds the key for its existence check (signed HEADs only).
+        self.assertIn(holders, (["Publish the staged Lake cache"],
+                                ["Check which artifacts the bucket already holds", "Publish the staged Lake cache"]))
+        for step in steps:
+            if step.get("name") in holders:
+                self.assertNotIn("python3", step["run"])
         self.assertNotIn("actions/cache", str(steps))
         confirm = next(step for step in steps if step.get("name") == finalizer.CONFIRM)
         self.assertIn('--expected "$RUNNER_TEMP/lake-publication-plan/outputs.jsonl"', confirm["run"])

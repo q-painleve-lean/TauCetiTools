@@ -5,9 +5,10 @@ A participant is a human GitHub account that has opened a pull request or issue,
 participated in one of those conversations (including reviews), or authored a
 default-branch commit in any of the four project repositories.
 
-The PR/issue participant connections avoid downloading every individual comment.
-The largest repository still takes about a minute to scan, so this is intended for
-the daily Pages build, not for a request-time web endpoint. Pure stdlib; `gh` supplies
+The PR/issue participant connections avoid downloading every individual comment, but
+the largest repository has too many conversations to scan in one build. With --state,
+a scan that is stopped goes on from its last page in the next run, and once it has reached
+the end, later runs read only the conversations updated since. Pure stdlib; `gh` supplies
 authenticated GitHub access. Cross-repository queries rely on all four repositories
 remaining public.
 """
@@ -16,6 +17,7 @@ import argparse
 import datetime as dt
 import html
 import json
+import os
 import subprocess
 import sys
 import time
@@ -68,7 +70,7 @@ def gh_json(*args: str):
                 timeout=120,
             ).stdout
             return json.loads(out)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError):
             if attempt == 2:
                 raise
             delay = 2 ** attempt
@@ -76,24 +78,34 @@ def gh_json(*args: str):
             time.sleep(delay)
 
 
-def connection_query(field: str) -> str:
+# Conversations per GraphQL page, largest first; a page that keeps failing is retried smaller.
+PAGE_SIZES = (100, 50, 25, 10)
+# After this many good pages, try the next larger size again: one heavy page should not slow the rest.
+GOOD_PAGES_TO_GROW = 20
+# Read again this far behind the start of the last scan, for an update GitHub indexed late.
+OVERLAP = dt.timedelta(hours=1)
+
+
+def connection_query(field: str, updated: bool = False) -> str:
     if field == "pullRequests":
         states = "[OPEN, CLOSED, MERGED]"
     elif field == "issues":
         states = "[OPEN, CLOSED]"
     else:
         raise ValueError(f"unsupported connection: {field}")
+    order = "UPDATED_AT, direction: DESC" if updated else "CREATED_AT, direction: ASC"
     return f"""
-query($owner: String!, $name: String!, $cursor: String) {{
+query($owner: String!, $name: String!, $cursor: String, $first: Int!) {{
   repository(owner: $owner, name: $name) {{
     {field}(
-      first: 100,
+      first: $first,
       after: $cursor,
       states: {states},
-      orderBy: {{field: CREATED_AT, direction: ASC}}
+      orderBy: {{field: {order}}}
     ) {{
       nodes {{
         number
+        updatedAt
         author {{ login }}
         participants(first: 100) {{
           nodes {{ login }}
@@ -125,27 +137,75 @@ def actors_from_page(page: dict, field: str, repo: str) -> tuple[set[str], bool,
     return people, info["hasNextPage"], info.get("endCursor")
 
 
-def fetch_connection(repo: str, field: str) -> set[str]:
+def scan(repo: str, field: str, cursor: str | None = None, updated: bool = False):
+    """Yield (page, people, next cursor) from `cursor` on; the last page's next cursor is None."""
     owner, name = repo.split("/", 1)
-    query = connection_query(field)
-    people: set[str] = set()
-    cursor = None
+    query = connection_query(field, updated)
+    size, good = PAGE_SIZES[0], 0
     while True:
         args = [
             "api", "graphql",
             "-f", f"query={query}",
             "-f", f"owner={owner}",
             "-f", f"name={name}",
+            "-F", f"first={size}",
         ]
         if cursor is not None:
             args.extend(["-f", f"cursor={cursor}"])
-        page = gh_json(*args)
+        try:
+            page = gh_json(*args)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError):
+            # A page of 100 conversations with up to 100 participants each is heavy enough for
+            # GitHub to answer HTTP 502 repeatedly; every retry of the same page then fails the
+            # whole scan. Ask for fewer conversations from the same cursor instead.
+            smaller = [s for s in PAGE_SIZES if s < size]
+            if not smaller:
+                raise
+            size, good = smaller[0], 0
+            print(f"{repo} {field}: retrying from the same cursor with pages of {size}",
+                  file=sys.stderr)
+            continue
+        good += 1
+        if good >= GOOD_PAGES_TO_GROW and size < PAGE_SIZES[0]:
+            size, good = min(s for s in PAGE_SIZES if s > size), 0
         found, has_next, cursor = actors_from_page(page, field, repo)
-        people.update(found)
-        if not has_next:
-            return people
-        if not cursor:
+        if has_next and not cursor:
             raise RuntimeError(f"{repo} {field} pagination had no end cursor")
+        yield page, found, cursor if has_next else None
+        if not has_next:
+            return
+
+
+def fetch_connection(repo: str, field: str, state: dict | None = None, save=lambda: None) -> set[str]:
+    """Everyone in the repository's conversations of one kind.
+
+    `state` holds what earlier runs found, and is brought up to date: "people"; "cursor" and
+    "started" while the first scan is unfinished, saved after each page; and then "since", the
+    start of the last finished scan. Someone who once took part stays counted.
+    """
+    state = {} if state is None else state
+    people = set(state.get("people", []))
+    now = dt.datetime.now(dt.timezone.utc)
+    if state.get("since"):
+        oldest = dt.datetime.fromisoformat(state["since"]) - OVERLAP
+        for page, found, _ in scan(repo, field, updated=True):
+            people |= found
+            times = [item["updatedAt"] for item in page["data"]["repository"][field]["nodes"]]
+            if times and dt.datetime.fromisoformat(min(times).replace("Z", "+00:00")) < oldest:
+                break
+        state.update(people=sorted(people), since=now.isoformat())
+    else:
+        state.setdefault("started", now.isoformat())
+        for _, found, cursor in scan(repo, field, state.get("cursor")):
+            people |= found
+            state["people"] = sorted(people)
+            if cursor:
+                state["cursor"] = cursor
+                save()
+        state["since"] = state.pop("started")
+        state.pop("cursor", None)
+    save()
+    return people
 
 
 def fetch_contributors(repo: str) -> set[str]:
@@ -167,12 +227,36 @@ def fetch_contributors(repo: str) -> set[str]:
     return people
 
 
-def fetch_all() -> dict[str, set[str]]:
+def load_state(path: str | None) -> dict:
+    """What earlier runs found, or nothing if there is no such file or it cannot be read."""
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as state_file:
+            state = json.load(state_file)
+        if not isinstance(state, dict):
+            raise ValueError("not an object")
+        return state
+    except (OSError, ValueError) as exc:
+        print(f"ignoring unreadable state {path}: {exc}", file=sys.stderr)
+        return {}
+
+
+def fetch_all(state_path: str | None = None) -> dict[str, set[str]]:
+    state = load_state(state_path)
+
+    def save() -> None:
+        if state_path:  # a run can be stopped at any point, so never leave half a file
+            with open(state_path + ".tmp", "w", encoding="utf-8") as out:
+                json.dump(state, out)
+            os.replace(state_path + ".tmp", state_path)
+
     result = {}
     for repo, _, _ in REPOSITORIES:
+        kept = state.setdefault(repo, {})
         result[repo] = (
-            fetch_connection(repo, "pullRequests")
-            | fetch_connection(repo, "issues")
+            fetch_connection(repo, "pullRequests", kept.setdefault("pullRequests", {}), save)
+            | fetch_connection(repo, "issues", kept.setdefault("issues", {}), save)
             | fetch_contributors(repo)
         )
     return result
@@ -266,6 +350,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", help="offline JSON snapshot; otherwise query GitHub with gh")
     ap.add_argument("--dump-data", help="write the fetched, filtered actor snapshot as JSON")
+    ap.add_argument("--state", help="keep what was found in this file, and read only what is new since")
     ap.add_argument("--title", default="Tau Ceti — human participation")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
@@ -276,7 +361,7 @@ if __name__ == "__main__":
             people, generated = load_data(args.data)
             as_of = generated or today
         else:
-            people = fetch_all()
+            people = fetch_all(args.state)
             as_of = today
         if args.dump_data:
             dump_data(args.dump_data, people, as_of)

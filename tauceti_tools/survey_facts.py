@@ -11,6 +11,8 @@ import os
 import re
 from pathlib import Path
 
+from .roadmap_labels import label_key
+
 SPEC = json.loads(Path(__file__).with_name("survey_contract.json").read_text())
 CONTRACT = SPEC["id"]
 
@@ -36,6 +38,11 @@ def target_focuses(body):
 
 
 def roadmap_focuses(labels, targets=(), branch=""):
+    """A PR's roadmap focuses as label keys (`roadmap_labels.label_key`), None when unresolved.
+
+    A key is the area name itself unless the name is too long for a GitHub label, so compare a
+    roadmap name with these through `label_key(name)`, or use `in_scope`.
+    """
     labels = {label for label in labels if label.startswith("roadmap/")}
     areas = labels - {"roadmap/", "roadmap/none", "roadmap/Unknown"}
     if areas:
@@ -45,7 +52,7 @@ def roadmap_focuses(labels, targets=(), branch=""):
     if "roadmap/none" in labels:
         return set()
     if targets:
-        return set(targets)
+        return {label_key(target) for target in targets}
     return None if not labels and branch.startswith("roadmap/") else set()
 
 
@@ -56,8 +63,8 @@ def in_scope(labels, targets=(), branch="", roadmap="any", skip=()):
     if areas is None or not areas:
         return True
     if roadmap not in ("", "any", "auto"):
-        return roadmap in areas
-    return bool(areas - set(skip))
+        return label_key(roadmap) in areas
+    return bool(areas - {label_key(area) for area in skip})
 
 
 def _comment_id(comment):
@@ -77,7 +84,8 @@ def scoreboard_order(comment):
     return (comment.get("updated_at") or comment.get("created_at") or "", _comment_id(comment))
 
 
-def scoreboard(comments):
+def _newest_board(comments):
+    """The newest completed scoreboard as (comment, parsed meta), or (None, None)."""
     marked = [
         c
         for _, c in sorted(
@@ -93,8 +101,20 @@ def scoreboard(comments):
         except ValueError:
             continue
         if isinstance(parsed, dict) and parsed.get("mode") != "init":
-            return parsed
-    return None
+            return c, parsed
+    return None, None
+
+
+def scoreboard(comments):
+    return _newest_board(comments)[1]
+
+
+def _author(comment):
+    """The login of the account that posted `comment`, or None. A board's own `submitted_by` is
+    whatever its author wrote; this is who the forge says posted it."""
+    user = comment.get("user") if isinstance(comment, dict) else None
+    login = user.get("login") if isinstance(user, dict) else None
+    return login if isinstance(login, str) and login else None
 
 
 def newest_contest(comments):
@@ -173,8 +193,12 @@ def deprecation_repair_finished(comments, head):
 
 
 def summarize(issue_comments, review_comments):
+    board, meta = _newest_board(issue_comments)
     return {
-        "meta": compact_meta(scoreboard(issue_comments)),
+        "meta": compact_meta(meta),
+        # Whose board `meta` is, so a reader that counts only some accounts' boards can tell
+        # without the comments. None with no board, or from an index built before the field.
+        "meta_author": _author(board),
         "contest": newest_contest(review_comments),
         "rebase_heads": rebase_heads(issue_comments),
     }

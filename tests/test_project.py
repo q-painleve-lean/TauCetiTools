@@ -127,6 +127,23 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(render(source, project),
                          "find Arcturus -name '*.lean'\nTauCetiProject/TauCetiTools\nTauCetiProject/TauCetiReview\n")
 
+    def test_repair_bot_login_is_the_project_automation_app(self):
+        from tauceti_tools.templates import render
+        source = "      repair_bot_login: tauceti-review-bot[bot]\n"
+        project = parse(initial_configuration("kim-em/Arcturus", "human").encode())
+        self.assertEqual(render(source, project), "      repair_bot_login: arcturus-automation[bot]\n")
+        # GitHub's slug of the App name `Example.Ceti-automation`, as for `deepsource.io`.
+        dotted = parse(initial_configuration("o/Example.Ceti", "human").encode())
+        self.assertEqual(render(source, dotted), "      repair_bot_login: example-ceti-automation[bot]\n")
+        # The documented section, through parsing: it needs no `mode`.
+        custom = initial_configuration("kim-em/Arcturus", "human") + '\n[services.automation]\napp_slug = "arcturus-bot"\n'
+        self.assertEqual(render(source, parse(custom.encode())), "      repair_bot_login: arcturus-bot[bot]\n")
+        for section in ('app_slug = "Arcturus Bot"', 'app_slug = ""', 'mode = "custom"\napp_slug = "arcturus-bot"', "app_slug = 1"):
+            with self.subTest(section=section), self.assertRaises(ConfigError):
+                parse((initial_configuration("kim-em/Arcturus", "human") + "\n[services.automation]\n" + section + "\n").encode())
+        tauceti = parse(initial_configuration("TauCetiProject/TauCeti", "human").encode())
+        self.assertEqual(render(source, tauceti), source)
+
     def test_configuration_snapshot_does_not_follow_file_edits(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"XDG_STATE_HOME": tmp}, clear=True):
             config = Path(tmp) / "project.toml"
@@ -156,6 +173,32 @@ class ProjectTests(unittest.TestCase):
         # Only TauCetiTools may follow its protected main branch.
         project = parse((text + '\n[tools.tools]\nrepo="one/Tools"\nref="main"\n').encode())
         self.assertEqual(project.tool("tools")["ref"], "main")
+
+    def test_scoreboard_signers_reach_the_review_engine_as_written(self):
+        text = initial_configuration("one/Project", "human")
+        self.assertNotIn("TAUCETI_SCOREBOARD_SIGNERS", parse(text.encode()).environment())
+        for value in ("@one/reviewers", "*", "alice, bob_2, review-app[bot]",
+                      "@one/reviewers since 2026-12-15T00:00:00Z", "alice, bob since 2026-12-15T01:00:00+01:00",
+                      "alice since 2028-02-29T23:59:59.5-08:00"):
+            with self.subTest(value=value):
+                project = parse((text + f'\n[review]\nsigners = "{value}"\n').encode())
+                self.assertEqual(project.environment()["TAUCETI_SCOREBOARD_SIGNERS"], value)
+                self.assertEqual(project._local_environment()["TAUCETI_SCOREBOARD_SIGNERS"], value)
+        for bad in ('""', '"@reviewers"', '"@one/team/extra"', '"alice; bob"', '"alice,,bob"', '["alice"]',
+                    '"* since 2026-12-15T00:00:00Z"', '"alice since 2026-12-15T00:00:00"', '"alice since noon"',
+                    '"alice since 2026-02-30T00:00:00Z"', '"@one/reviewers since 2026-12-15T24:30:00.5+01:00"'):
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
+                parse((text + f"\n[review]\nsigners = {bad}\n").encode())
+
+    def test_a_hosts_signers_stand_unless_the_project_sets_its_own(self):
+        text = initial_configuration("one/Project", "human")
+        for setting, expected in (("", "alice,bob"), ('\n[review]\nsigners = "@one/reviewers"\n', "@one/reviewers")):
+            with self.subTest(setting=setting), tempfile.TemporaryDirectory() as tmp, patch.dict(
+                    os.environ, {"XDG_STATE_HOME": tmp, "TAUCETI_SCOREBOARD_SIGNERS": "alice,bob"}, clear=True):
+                config = Path(tmp) / "project.toml"
+                config.write_text(text + setting)
+                bootstrap(["--conf", str(config)])
+                self.assertEqual(os.environ["TAUCETI_SCOREBOARD_SIGNERS"], expected)
 
     def test_inaccessible_repository_has_no_false_absence_or_implicit_creation(self):
         class Unavailable:
@@ -233,6 +276,21 @@ class ProjectTests(unittest.TestCase):
         self.assertIn("optional extras", output.getvalue())
         self.assertIn("Roadmap authoring (WIP)", output.getvalue())
         self.assertIn(finding.verify, output.getvalue())
+
+    def test_windows_drive_paths_are_local_configuration_files(self):
+        from tauceti_tools.project import read_source
+
+        for source in (r"C:\Users\me\project\tauceti.toml", "C:/Users/me/project/tauceti.toml",
+                       r"d:\tauceti.toml"):
+            with self.subTest(source=source), \
+                    patch("tauceti_tools.project.Path.read_bytes", return_value=b"local") as read, \
+                    patch("urllib.request.urlopen") as urlopen:
+                self.assertEqual(read_source(source), b"local")
+                read.assert_called_once()
+                urlopen.assert_not_called()
+        for source in ("c:relative.toml", "http://example.org/tauceti.toml", "ftp://example.org/tauceti.toml"):
+            with self.subTest(source=source), self.assertRaisesRegex(ConfigError, "HTTPS"):
+                read_source(source)
 
     def test_roadmap_authoring_config_url_is_public_https(self):
         text = initial_configuration("one/Project", "human")

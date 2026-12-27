@@ -1,9 +1,11 @@
 """Exercise setup previews and PR creation against local Git repositories."""
 
 import io
+import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -12,9 +14,10 @@ from unittest.mock import patch
 
 from tauceti_tools.cli import main
 from tauceti_tools.credentials import app_setup
+from tauceti_tools.deployment import app_manifest
 from tauceti_tools.doctor import Finding
-from tauceti_tools.project import ConfigError, load
-from tauceti_tools.templates import ASSETS, configuration_pr, materialize, write_project
+from tauceti_tools.project import CANONICAL, ConfigError, load
+from tauceti_tools.templates import ASSETS, configuration_pr, materialize, run_script, write_project
 
 
 class SetupFixture(unittest.TestCase):
@@ -106,6 +109,32 @@ class SetupTemplateTests(SetupFixture):
                 self.assertIn("scripts/pr_status/batch.py", workflow)
                 self.assertFalse((checkout / ".github/workflows/zulip-healthcheck.yml").exists())
 
+    def test_members_read_is_requested_and_registered_only_to_list_a_signers_team(self):
+        from tauceti_tools.project import parse
+        from tauceti_tools.scaffold import initial_configuration
+
+        cases = [("one/Project", None, False), ("one/Project", "*", False), ("one/Project", "alice, bob", False),
+                 ("one/Project", "@one/reviewers", True), ("TauCetiProject/TauCeti", None, True),
+                 ("TauCetiProject/TauCeti", "*", False)]
+        pins = self.config.read_text().partition("\n[tools.tools]")
+        for index, (repository, signers, expected) in enumerate(cases):
+            with self.subTest(repository=repository, signers=signers):
+                text = initial_configuration(repository, "human") + "".join(pins[1:])
+                if signers:
+                    text += f'[review]\nsigners = "{signers}"\n'
+                checkout = self.root / f"signers-{index}"
+                checkout.mkdir()
+                project = parse(text.encode())
+                write_project(project, checkout)
+                workflow = (checkout / ".github/workflows/pr-status.yml").read_text()
+                self.assertEqual(workflow.count("permission-members: read"), int(expected))
+                # The App a project is told to register can mint the token its workflow asks for.
+                self.assertEqual(app_manifest(project, "automation")["default_permissions"].get("members"),
+                                 "read" if expected else None)
+                self.assertEqual("Organization permissions: Members: Read-only" in app_setup(project, "automation")[1][1],
+                                 expected)
+                self.assertNotIn("members", app_manifest(project, "collector")["default_permissions"])
+
     def test_app_permission_prerequisite_precedes_registration(self):
         _, steps = app_setup(self.project, "automation", organization=True)
         self.assertIn("organization owner or an authorized GitHub App manager", steps[0])
@@ -126,6 +155,83 @@ class SetupTemplateTests(SetupFixture):
         with patch("tauceti_tools.doctor.diagnose", return_value=[Finding("test", "failed", "missing", "present")]), \
                 redirect_stdout(io.StringIO()):
             self.assertEqual(main(["doctor", "--conf", str(self.config)]), 1)
+
+
+
+class BumpGuardDispatchTests(SetupFixture):
+    def setUp(self):
+        super().setUp()
+        self.base = self.root / "base"
+        self.candidate = self.root / "candidate with spaces"
+        manifest = {"packages": [
+            {"name": "cslib", "type": "git", "url": "https://github.com/leanprover/cslib",
+             "rev": "a" * 40, "inputRev": "main", "inherited": False},
+            {"name": "mathlib", "type": "git",
+             "url": "https://github.com/leanprover-community/mathlib4",
+             "rev": "b" * 40, "inputRev": "master", "inherited": True},
+        ]}
+        for directory in (self.base, self.candidate):
+            directory.mkdir()
+            (directory / "lakefile.toml").write_text('name = "Project"\n')
+            (directory / "lean-toolchain").write_text("leanprover/lean4:v4.36.0-rc1\n")
+            (directory / "lake-manifest.json").write_text(json.dumps(manifest))
+            manifest["packages"][0]["rev"] = "c" * 40
+        self.calls = self.root / "guard-call"
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        python = bin_dir / "python3"
+        python.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "-m" ] && [ "$2" = "tauceti_tools" ] && '
+            '[ "$3" = "upstreams" ] && [ "$4" = "guard" ]; then\n'
+            '  printf "%s\\n" "$@" > "$GUARD_CALL"\n'
+            '  exit "$GUARD_EXIT"\n'
+            'fi\n'
+            'exec "$GUARD_PYTHON" "$@"\n'
+        )
+        python.chmod(0o755)
+        self.env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
+                        PYTHONPATH=str(Path(__file__).resolve().parents[1]),
+                        GUARD_PYTHON=sys.executable, GUARD_CALL=str(self.calls),
+                        GUARD_EXIT="0", TAUCETI_REPO=self.project.content,
+                        TAUCETI_CONF_SNAPSHOT=str(self.config))
+
+    def run_guard(self):
+        shared = self.root / "shared"
+        materialize(self.project, shared)
+        return subprocess.run(
+            ["bash", str(shared / "check-bump.sh"), str(self.base), str(self.base), str(self.candidate)],
+            env=self.env, capture_output=True, text=True,
+        )
+
+    def test_materialized_downstream_dispatches_cslib_only_bump_and_preserves_exit_status(self):
+        for status in (0, 7):
+            with self.subTest(status=status):
+                self.env["GUARD_EXIT"] = str(status)
+                result = self.run_guard()
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertEqual(self.calls.read_text().splitlines(), [
+                    "-m", "tauceti_tools", "upstreams", "guard", "--conf", str(self.config),
+                    "--base", str(self.base), "--merge-base", str(self.base),
+                    "--checkout", str(self.candidate),
+                ])
+
+    def test_legacy_and_unconfigured_projects_keep_mathlib_guard(self):
+        for mode in ("canonical", "no-snapshot", "no-repository"):
+            with self.subTest(mode=mode):
+                with patch.dict(self.env):
+                    self.project.raw["repositories"]["content"] = "one/Project"
+                    if mode == "canonical":
+                        self.project.raw["repositories"]["content"] = CANONICAL
+                        self.env["TAUCETI_REPO"] = CANONICAL
+                    elif mode == "no-snapshot":
+                        self.env.pop("TAUCETI_CONF_SNAPSHOT")
+                    else:
+                        self.env.pop("TAUCETI_REPO")
+                    result = self.run_guard()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("mathlib rev unchanged but the manifest changed", result.stdout)
+                    self.assertFalse(self.calls.exists())
 
 
 class SetupPRTests(SetupFixture):
@@ -237,6 +343,75 @@ class SetupPRTests(SetupFixture):
                 self.assertTrue(directory.exists())
                 self.assertEqual(self.git("-C", str(directory), "log", "-1", "--format=%s").strip(),
                                  "Configure shared Tau Ceti project tooling")
+
+
+class RunScriptTests(unittest.TestCase):
+    def test_shell_scripts_start_the_bash_found_on_path(self):
+        # On Windows a bare "bash" is looked up in System32 before PATH, which starts the WSL
+        # launcher when WSL is installed, even when Git Bash is first on PATH.
+        for found, expected in (("/opt/first-on-path/bash", "/opt/first-on-path/bash"), (None, "bash")):
+            with self.subTest(found=found), patch("tauceti_tools.templates.bootstrap", return_value=None), \
+                    patch("tauceti_tools.templates.shutil.which", return_value=found) as which, \
+                    patch("tauceti_tools.templates.subprocess.Popen") as call:
+                call.return_value.__enter__.return_value.wait.return_value = 0
+                self.assertEqual(run_script("lake-cache-get.sh", ["."]), 0)
+                command = call.call_args.args[0]
+                self.assertEqual(command[0], expected)
+                self.assertEqual(Path(command[1]).name, "lake-cache-get.sh")
+                self.assertEqual(command[2:], ["."])
+                which.assert_called_once_with("bash")
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX signals")
+class ScriptSignalTests(unittest.TestCase):
+    def test_sigterm_reaches_the_script_which_cleans_up_before_the_wrapper_exits(self):
+        with tempfile.TemporaryDirectory() as name:
+            marker = Path(name) / "cleaned"
+            script = (
+                "import signal, sys, time\n"
+                "def stop(number, frame):\n"
+                f"    open({str(marker)!r}, 'w').close()\n"
+                "    sys.exit(7)\n"
+                "signal.signal(signal.SIGTERM, stop)\n"
+                "print('ready', flush=True)\n"
+                "time.sleep(60)\n"
+            )
+            (Path(name) / "scripts").mkdir()
+            (Path(name) / "scripts/stopper.py").write_text(script)
+            wrapper = (
+                "from pathlib import Path\n"
+                "from unittest.mock import patch\n"
+                "import tauceti_tools.templates as templates\n"
+                f"with patch.object(templates, 'ASSETS', Path({name!r})), "
+                "patch.object(templates, 'bootstrap', return_value=None):\n"
+                "    raise SystemExit(templates.run_script('stopper.py', []))\n"
+            )
+            root = Path(__file__).resolve().parents[1]
+            outer = subprocess.Popen(
+                [sys.executable, "-c", wrapper],
+                env=dict(os.environ, PYTHONPATH=str(root)),
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            with outer:
+                self.assertEqual(outer.stdout.readline().strip(), "ready")
+                outer.terminate()  # the wrapper alone, as a timeout that signals one PID does
+                self.assertEqual(outer.wait(timeout=30), 7)
+            self.assertTrue(marker.exists())
+
+    def test_signals_before_the_script_starts_are_held_for_it(self):
+        from unittest.mock import Mock
+
+        from tauceti_tools.templates import ForwardedSignals
+
+        signals = ForwardedSignals()
+        signals.handle(15, None)
+        self.assertEqual(signals.pending, [15])
+        process = Mock()
+        signals.attach(process)
+        process.send_signal.assert_called_once_with(15)
+        process.send_signal.side_effect = ValueError("unsupported signal on Windows")
+        signals.handle(2, None)  # must not escape the handler
 
 
 if __name__ == "__main__":

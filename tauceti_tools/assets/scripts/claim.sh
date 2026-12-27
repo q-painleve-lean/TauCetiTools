@@ -128,7 +128,11 @@ push_cas() {
     grep -qiE 'stale info|cannot lock ref.*(expected|reference already exists)' <<<"$out" && return 1
     echo "claim: unexpected push error on $1: $out" >&2; return 2
 }
-push_delete() { g push --force-with-lease="$1:$2" origin ":$1" >/dev/null 2>&1; }
+push_delete() {
+    local out
+    out=$(g push --force-with-lease="$1:$2" origin ":$1" 2>&1) && return 0
+    echo "claim: delete push failed on $1: $out" >&2; return 1
+}
 
 cmd_acquire() {
     local key="$1" ttl="${2:-$DEFAULT_TTL}" ref cur js owner n

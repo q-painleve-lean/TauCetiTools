@@ -18,6 +18,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -32,6 +33,14 @@ CANONICAL = "TauCetiProject/TauCeti"
 DOCS = "https://github.com/TauCetiProject/TauCetiTools/blob/main/docs/project-setup.md"
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 REF_RE = re.compile(r"[0-9a-f]{40}\Z")
+_LOGIN = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[bot\])?"
+# The review engine's grammar for scoreboard signers: a team, every account, or named logins. A
+# team or logins may end in `since <instant>`, which counts the boards last edited before it.
+_INSTANT = r"\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)"
+SIGNERS_RE = re.compile(
+    rf"(?:@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+|{_LOGIN}(?:\s*,\s*{_LOGIN})*)"
+    rf"(?:\s+since\s+(?P<since>{_INSTANT}))?|\*"
+)
 QUALIFIED_ONLY = "qualified-only:unavailable"
 QUALIFIED_CONTEXT_VARIABLES = (
     "TAUCETI_QUALIFIED_ONLY", "TAUCETI_SOURCE_CANDIDATE", "CLAIM_REPO", "CLAIM_GIT_URL",
@@ -183,6 +192,14 @@ class Project:
         return bool(self.raw.get("features", {}).get(name, False))
 
     @property
+    def lists_signers_team(self) -> bool:
+        """Whether the merge gate lists a team for this project, which takes organization Members: read.
+
+        Tau Ceti's default signers are a team; any other project's are every account."""
+        signers = self.raw.get("review", {}).get("signers", "")
+        return signers.startswith("@") or (not signers and self.legacy)
+
+    @property
     def state_root(self) -> Path:
         try:
             import pwd
@@ -196,8 +213,11 @@ class Project:
     def _local_environment(self) -> dict[str, str]:
         """Non-authoritative local settings shared by launchers and trusted CI."""
         cache = self.service("cache")
+        signers = self.raw.get("review", {}).get("signers")
         return {
             "TAUCETI_RUBRICS": json.dumps(self.raw.get("review", {}).get("rubrics", [])),
+            # Exported only when set: a project that leaves it out leaves a host's own value standing.
+            **({"TAUCETI_SCOREBOARD_SIGNERS": signers} if signers else {}),
             "TAUCETI_BASE_BRANCH": self.branch,
             "TAUCETI_LEAN_ROOT": self.roots[0],
             "TAUCETI_LEAN_ROOTS": json.dumps(self.roots),
@@ -451,12 +471,36 @@ def _validate(raw: dict, source: str) -> Project:
         raise ConfigError("review.rubrics must be a nonempty list of rubric names")
     if "rubrics_ref" in review and not REF_RE.fullmatch(str(review["rubrics_ref"])):
         raise ConfigError("review.rubrics_ref must be an immutable full commit SHA")
+    signers = SIGNERS_RE.fullmatch(review["signers"]) if isinstance(review.get("signers"), str) else None
+    if "signers" in review and not signers:
+        raise ConfigError('review.signers must be "@org/team" or a comma-separated list of logins, either '
+                          'optionally followed by "since <ISO-8601 instant with its offset>", or "*"')
+    if signers and signers["since"]:
+        # The grammar admits 2026-02-30; the review engine parses the instant at every gate run.
+        try:
+            datetime.fromisoformat(re.sub(r"\.\d+", "", signers["since"]).replace("Z", "+00:00"))
+        except ValueError as error:
+            raise ConfigError(f'review.signers: {signers["since"]} is not an instant ({error})') from None
     for name, value in _table(raw, "features").items():
         if not isinstance(value, bool):
             raise ConfigError(f"features.{name} must be true or false")
     if raw.get("features", {}).get("progress") and not raw.get("tools", {}).get("progress"):
         raise ConfigError("features.progress = true requires [tools.progress] repo and a full immutable ref")
     for name, value in _table(raw, "services").items():
+        if name == "automation":
+            # Not a service with a mode: the project's own automation App, named by its slug. The PR
+            # build recognizes the App's lint repair PRs by `<app_slug>[bot]` (templates.automation_login).
+            if (
+                not isinstance(value, dict)
+                or set(value) != {"app_slug"}
+                or not isinstance(value["app_slug"], str)
+                or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", value["app_slug"])
+            ):
+                raise ConfigError(
+                    "services.automation takes only app_slug, the automation App's slug "
+                    "(lower-case letters, digits and -)"
+                )
+            continue
         if not isinstance(value, dict) or value.get("mode") not in ("off", "hosted", "custom"):
             raise ConfigError(f"services.{name}.mode must be off, hosted or custom")
         for key in ("url", "artifact_url", "revision_url", "artifact_write_url", "revision_write_url"):
@@ -491,9 +535,14 @@ def _validate(raw: dict, source: str) -> Project:
     return Project(raw, source)
 
 
+WINDOWS_DRIVE_PATH_RE = re.compile(r"[A-Za-z]:[\\/]")
+
+
 def read_source(source: str) -> bytes:
     url = urllib.parse.urlsplit(source)
-    if url.scheme:
+    # urlsplit reads the drive letter of an absolute Windows path (C:\... or C:/...) as a
+    # one-letter scheme; such a source is a local file, not online configuration.
+    if url.scheme and not WINDOWS_DRIVE_PATH_RE.match(source):
         if url.scheme != "https" or not url.hostname or url.username or url.password:
             raise ConfigError("Online configuration must use HTTPS without embedded credentials")
         if url.hostname == "github.com" and "/blob/" in url.path:

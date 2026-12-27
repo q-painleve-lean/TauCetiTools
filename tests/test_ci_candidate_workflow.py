@@ -331,6 +331,95 @@ class Workflow(unittest.TestCase):
                 )
                 self.assertEqual(result["verdicts"]["publication"], "infrastructure")
 
+    def test_reused_build_job_is_rejected_at_once_even_with_incomplete_publisher_steps(self):
+        for publisher_changes in ({}, {"steps": None}, {"steps": []}):
+            with self.subTest(publisher=publisher_changes):
+                self.elapsed = 0
+                verdict, warnings = self.finalize_with_warnings(self.publisher_reader(
+                    builder_changes={"started_at": "2026-11-07T20:37:33Z"}, publisher_changes=publisher_changes))
+                self.assertEqual(verdict, "infrastructure")
+                self.assertEqual(self.elapsed, 0)
+                self.assertIn("not after this attempt's start 2026-11-07T20:37:33Z", warnings)
+
+    def test_lag_grace_is_not_restarted_by_pending_reads_of_a_completed_publisher(self):
+        good_step = self.publisher_reader().get("/actions/runs/101/attempts/2/jobs?per_page=100")["jobs"][1]["steps"][0]
+        late = dict(good_step, completed_at="2026-11-07T20:41:30Z")
+        lagging = self.publisher_reader(publisher_changes={"steps": [late]})
+        pending = self.publisher_reader(publisher_changes={"steps": None})
+        reader = self.publisher_reader()
+        reader.get = lambda path: (lagging if self.elapsed % 60 == 0 else pending).get(path)
+        verdict, warnings = self.finalize_with_warnings(reader)
+        self.assertEqual(verdict, "infrastructure")
+        self.assertEqual(self.elapsed, cw.PUBLICATION_LAG_GRACE)
+        self.assertIn("execution timestamps out of order", warnings)
+
+    def test_lag_grace_expires_when_later_reads_stay_pending_or_fail(self):
+        good_step = self.publisher_reader().get("/actions/runs/101/attempts/2/jobs?per_page=100")["jobs"][1]["steps"][0]
+        late = dict(good_step, completed_at="2026-11-07T20:41:30Z")
+        lagging = self.publisher_reader(publisher_changes={"steps": [late]})
+        pending = self.publisher_reader(publisher_changes={"steps": None})
+
+        class Failing:
+            def get(self, path):
+                raise EvidenceUnavailable("transient API outage")
+
+        for later in (pending, Failing()):
+            with self.subTest(later=type(later).__name__):
+                self.elapsed = 0
+                reader = self.switching_reader(lagging, later, 30)
+                verdict, warnings = self.finalize_with_warnings(reader)
+                self.assertEqual(verdict, "infrastructure")
+                self.assertEqual(self.elapsed, cw.PUBLICATION_LAG_GRACE)
+                self.assertIn("execution timestamps out of order", warnings)
+
+    def test_lag_grace_survives_reads_that_miss_the_publisher(self):
+        good_step = self.publisher_reader().get("/actions/runs/101/attempts/2/jobs?per_page=100")["jobs"][1]["steps"][0]
+        late = dict(good_step, completed_at="2026-11-07T20:41:30Z")
+        lagging = self.publisher_reader(publisher_changes={"steps": [late]})
+        builder_only = self.publisher_reader()
+        listing = builder_only.get("jobs?per_page=100")
+        missing = self.publisher_reader(jobs_changes={"total_count": 1, "jobs": listing["jobs"][:1]})
+        for name, reader in (
+            ("disappears", self.switching_reader(lagging, missing, 30)),
+            ("alternates", self.publisher_reader()),
+        ):
+            if name == "alternates":
+                reader.get = lambda path: (lagging if self.elapsed % 60 == 0 else missing).get(path)
+            with self.subTest(publisher=name):
+                self.elapsed = 0
+                verdict, warnings = self.finalize_with_warnings(reader)
+                self.assertEqual(verdict, "infrastructure")
+                self.assertEqual(self.elapsed, cw.PUBLICATION_LAG_GRACE)
+                self.assertIn("execution timestamps out of order", warnings)
+
+    def test_partial_job_listings_still_report_recorded_failures_at_once(self):
+        listing = self.publisher_reader(publisher_changes={"conclusion": "failure"}).get("jobs?per_page=100")
+        for jobs_changes in (
+            {"total_count": 1, "jobs": listing["jobs"][1:]},
+            {"total_count": 3},
+        ):
+            with self.subTest(jobs=jobs_changes):
+                self.elapsed = 0
+                verdict, warnings = self.finalize_with_warnings(self.publisher_reader(
+                    publisher_changes={"conclusion": "failure"}, jobs_changes=jobs_changes))
+                self.assertEqual(verdict, "infrastructure")
+                self.assertEqual(self.elapsed, 0)
+                self.assertIn("publisher job conclusion failure", warnings)
+
+    def test_recorded_job_failures_decide_before_missing_evidence(self):
+        for builder_changes, publisher_changes, reason in (
+            ({"conclusion": "failure"}, {"steps": None}, "build job conclusion failure"),
+            ({"conclusion": "cancelled", "completed_at": None}, {}, "build job conclusion cancelled"),
+            ({"status": "unknown"}, {"steps": []}, "build job status unknown"),
+        ):
+            with self.subTest(builder=builder_changes, publisher=publisher_changes):
+                self.elapsed = 0
+                verdict, warnings = self.finalize_with_warnings(
+                    self.publisher_reader(builder_changes=builder_changes, publisher_changes=publisher_changes))
+                self.assertEqual(verdict, "infrastructure")
+                self.assertEqual(self.elapsed, 0)
+                self.assertIn(reason, warnings)
+
     def test_publication_rejects_captured_reused_job_execution(self):
         observation = json.loads((Path(__file__).parent / "fixtures/source-ci-partial-rerun.json").read_bytes())
         reused = dict(observation["job"])
@@ -385,6 +474,21 @@ class Workflow(unittest.TestCase):
                 {"completed_at": None},
             )
         ]
+        # Completed evidence that a lagging Jobs API can serve (out-of-order
+        # times, a missing confirmation step) is re-read for the short grace
+        # before the same verdict; definitive mismatches still decide at once.
+        lagging = [
+            {"builder_changes": {"completed_at": "2026-11-07T20:37:39Z"}},
+            {"builder_changes": {"completed_at": "2026-11-07T20:40:01Z"}},
+            {"publisher_changes": {"steps": [dict(good_step, name="Different step")]}},
+        ] + [
+            {"publisher_changes": {"steps": [dict(good_step, **change)]}}
+            for change in (
+                {"started_at": "2026-11-07T20:33:10Z"},
+                {"completed_at": "2026-11-07T20:41:01Z"},
+                {"completed_at": "2026-11-07T20:40:29Z"},
+            )
+        ]
         for changes in cases:
             with self.subTest(changes=changes):
                 self.elapsed = 0
@@ -412,7 +516,8 @@ class Workflow(unittest.TestCase):
                     reader=self.publisher_reader(**changes),
                 )
                 self.assertEqual(result["verdicts"]["publication"], "infrastructure")
-                self.assertEqual(self.elapsed, 1200 if incomplete else 0)
+                expected = 2700 if incomplete else cw.PUBLICATION_LAG_GRACE if changes in lagging else 0
+                self.assertEqual(self.elapsed, expected)
 
     def test_publication_accepts_all_bounded_fraction_lengths_on_supported_python_versions(self):
         for digits in ("1", "12", "123", "1234", "12345", "123456", "1234567", "12345678", "123456789"):
@@ -459,7 +564,124 @@ class Workflow(unittest.TestCase):
             reader=self.publisher_reader(publisher_changes={"steps": []}),
         )
         self.assertEqual(result["verdicts"]["publication"], "infrastructure")
-        self.assertEqual(self.elapsed, 1200)
+        self.assertEqual(self.elapsed, 2700)
+
+    def finalize_with_warnings(self, reader, context=None):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = cw.finalize(self.request, self.policy, context or self.context, self.evidence, reader=reader)
+        return result["verdicts"]["publication"], output.getvalue()
+
+    def settling_reader(self, settle_at, **lagging):
+        return self.switching_reader(self.publisher_reader(**lagging), self.publisher_reader(), settle_at)
+
+    def test_publication_rereads_lagging_completed_evidence_until_it_settles(self):
+        good_step = self.publisher_reader().get("/actions/runs/101/attempts/2/jobs?per_page=100")["jobs"][1]["steps"][0]
+        setup = dict(good_step, name="Set up job", started_at="2026-11-07T20:40:00Z", completed_at="2026-11-07T20:40:01Z")
+        for lagging in (
+            # The confirmation step record has not arrived yet.
+            {"publisher_changes": {"steps": [setup]}},
+            # The step record still carries a provisional end after the job's.
+            {"publisher_changes": {"steps": [dict(good_step, completed_at="2026-11-07T20:41:30Z")]}},
+            # The jobs listing is still partial.
+            {"jobs_changes": {"total_count": 3}},
+            {"jobs_changes": {"total_count": 1, "jobs": [self.publisher_reader().get("jobs?per_page=100")["jobs"][1]]}},
+        ):
+            with self.subTest(lagging=lagging):
+                self.elapsed = 0
+                verdict, warnings = self.finalize_with_warnings(self.settling_reader(60, **lagging))
+                self.assertEqual(verdict, "success")
+                self.assertEqual(self.elapsed, 60)
+                self.assertEqual(warnings, "")
+
+    def test_publication_lag_grace_is_bounded_and_explains_the_rejection(self):
+        good_step = self.publisher_reader().get("/actions/runs/101/attempts/2/jobs?per_page=100")["jobs"][1]["steps"][0]
+        late = dict(good_step, completed_at="2026-11-07T20:41:30Z")
+        verdict, warnings = self.finalize_with_warnings(self.publisher_reader(publisher_changes={"steps": [late]}))
+        self.assertEqual(verdict, "infrastructure")
+        self.assertEqual(self.elapsed, cw.PUBLICATION_LAG_GRACE)
+        self.assertEqual(len(warnings.splitlines()), 1)
+        self.assertTrue(warnings.startswith("::warning::source candidate publication not verified: "))
+        self.assertIn("execution timestamps out of order", warnings)
+        self.assertIn("confirm end 2026-11-07T20:41:30Z", warnings)
+        self.assertIn("publish end 2026-11-07T20:41:00Z", warnings)
+        # A lagging read that settles into a definitive mismatch decides at once.
+        self.elapsed = 0
+        verdict, warnings = self.finalize_with_warnings(
+            self.switching_reader(self.publisher_reader(publisher_changes={"steps": [late]}),
+                                  self.publisher_reader(publisher_changes={"conclusion": "failure"}), 30)
+        )
+        self.assertEqual(verdict, "infrastructure")
+        self.assertEqual(self.elapsed, 30)
+        self.assertIn("publisher job conclusion failure", warnings)
+
+    def switching_reader(self, first, second, at):
+        reader = self.publisher_reader()
+        reader.get = lambda path: (first if self.elapsed < at else second).get(path)
+        return reader
+
+    def test_definitive_publication_mismatches_fail_at_once_with_a_reason(self):
+        selector = dict(group="TauCetiQueueControl", labels=["self-hosted", "tauceti-fleet-queue-control"])
+        context = dict(self.context, publisher_runner=selector)
+        isolated = dict(runner_group_id=6, runner_group_name="taucetiqueuecontrol", labels=selector["labels"])
+        for changes, run_changes, context_used, reason in (
+            ({"runner_id": 9001}, {}, None, "publisher did not acquire the caller's isolated runner"),
+            (dict(isolated, labels=["self-hosted", "tauceti-fleet-pr"]), {}, context,
+             "labels [self-hosted,tauceti-fleet-pr]"),
+            ({"conclusion": "failure"}, {}, None, "publisher job conclusion failure"),
+            ({"runner_id": None}, {}, None, "completed publisher has runner_id None"),
+            ({"steps": [None, {}]}, {}, None, "publisher confirmation step missing"),
+            ({}, {"head_sha": "0" * 40}, None, "ValueError: evidence does not belong to the expected workflow"),
+        ):
+            with self.subTest(changes=changes, run_changes=run_changes):
+                self.elapsed = 0
+                verdict, warnings = self.finalize_with_warnings(
+                    self.publisher_reader(publisher_changes=changes, run_changes=run_changes), context_used
+                )
+                self.assertEqual(verdict, "infrastructure")
+                self.assertIn(reason, warnings)
+                self.assertEqual(len(warnings.splitlines()), 1)
+                # A missing confirmation among recorded steps can be lag; everything else is final.
+                expected = cw.PUBLICATION_LAG_GRACE if reason.startswith("publisher confirmation") else 0
+                self.assertEqual(self.elapsed, expected)
+
+    def test_publication_warning_cannot_inject_workflow_commands(self):
+        selector = dict(group="TauCetiQueueControl", labels=["self-hosted", "tauceti-fleet-queue-control"])
+        context = dict(self.context, publisher_runner=selector)
+        hostile = dict(runner_group_id=6, runner_group_name="taucetiqueuecontrol",
+                       labels=["self-hosted", "x\n::error::%0Ainjected\r::add-mask::y"])
+        verdict, warnings = self.finalize_with_warnings(self.publisher_reader(publisher_changes=hostile), context)
+        self.assertEqual(verdict, "infrastructure")
+        self.assertEqual(warnings.count("\n"), 1)
+        self.assertEqual(warnings.count("::"), 2)
+        self.assertTrue(warnings.startswith("::warning::"))
+        self.assertNotIn("%", warnings)
+        self.assertNotIn("\r", warnings)
+
+    def test_failed_finalize_names_its_verdicts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            evidence, output = root / "evidence.json", root / "result.json"
+            evidence.write_text(json.dumps(self.evidence))
+            stdout = io.StringIO()
+            with (
+                patch.object(cw, "context_from_environment", return_value=self.context),
+                patch.object(cw, "load_request", return_value=(self.request, self.policy)),
+                patch.object(cw, "GitHubEvidence",
+                             return_value=self.publisher_reader(publisher_changes={"conclusion": "cancelled"})),
+                contextlib.redirect_stdout(stdout),
+            ):
+                code = cw.main(["finalize", "--policy", "trusted.json", "--configuration", "trusted.toml",
+                                "--evidence", str(evidence), "--output", str(output)])
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            stdout.getvalue().splitlines(),
+            [
+                "::warning::source candidate publication not verified: publisher job conclusion cancelled",
+                "::warning::source candidate finalize verdicts: build=success, bump_guard=success,"
+                " publication=infrastructure, scope=success",
+            ],
+        )
 
     def test_publication_observation_retries_a_transient_api_failure_within_the_deadline(self):
         reader = self.publisher_reader()
@@ -829,7 +1051,13 @@ class PinGuard(unittest.TestCase):
         self.assertEqual(flags(added_lines=1251), {"SOURCE_SIZE_POLICY_COMPLETE": "1", "NEWFILE_TOO_LONG": "1"})
         self.assertEqual(flags(existing_lines=3001), {"SOURCE_SIZE_POLICY_COMPLETE": "1", "TOO_LARGE": "1"})
         self.assertEqual(self.member_policy(existing_lines=3001, pin_changed=True), {"SOURCE_SIZE_POLICY_COMPLETE": "1"})
-        self.assertEqual(self.member_policy(binary=True), {"SOURCE_SIZE_POLICY_COMPLETE": "1"})
+        # Binary content is measurable (zero lines), and the text-content guard rejects the member.
+        with contextlib.redirect_stdout(io.StringIO()):
+            binary = self.member_policy(binary=True)
+        self.assertEqual({key: value for key, value in binary.items() if key != "rejected_members"},
+                         {"SOURCE_SIZE_POLICY_COMPLETE": "1", "CONTENT_FORBIDDEN": "1"})
+        (record,) = binary["rejected_members"]
+        self.assertIn("Binary.lean contains a NUL byte", record["reasons"][0])
         # A moved file is neither new nor a full rewrite, matching the PR CI review-size guard.
         self.assertEqual(self.member_policy(moved_lines=2500), {"SOURCE_SIZE_POLICY_COMPLETE": "1"})
         self.assertEqual(
@@ -965,7 +1193,11 @@ class PinGuard(unittest.TestCase):
                 )
             self.assertEqual(status, 1)
             self.assertEqual(json.loads((root / "member-policy.json").read_text())["rejected_members"], [record])
-            self.assertEqual((root / "environment").read_text(), "SOURCE_SIZE_POLICY_COMPLETE=1\nTOO_LARGE=1\n")
+            # Without an execution read credential no approval can be read: restricted paths are refused.
+            self.assertEqual(
+                (root / "environment").read_text(),
+                "SOURCE_SIZE_POLICY_COMPLETE=1\nTOO_LARGE=1\nSOURCE_SCOPE_REFUSED=1\n",
+            )
 
     def test_source_pin_changes_use_the_configured_upstream_guard_without_legacy_source_bindings(self):
         root_tools = Path(__file__).resolve().parents[1]
@@ -999,6 +1231,180 @@ class PinGuard(unittest.TestCase):
             )
             self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
             self.assertTrue((root / "native-pin-guard-called").exists())
+
+
+REFUSED = {"SOURCE_SCOPE_REFUSED": "1"}
+
+
+class ScopeApproval(unittest.TestCase):
+    """`member_scope_approval`: restricted paths in a source candidate need the queue's recorded
+    admin approval of the exact GitHub member whose own commit changes them."""
+
+    def chain(self, *, repair_restricted=False, native_restricted=False, commits=None, files17=None):
+        """Member 17 (GitHub) changes AGENTS.md and Math/A.lean; member 18 changes Math/B.lean
+        (and AGENTS.md too with `repair_restricted`). Returns (request, policy, workspace, heads)."""
+        config = policy()
+        config = replace(config, member_sources=(config.source, config.execution))
+        root = Path(tempfile.mkdtemp(dir=self.directory.name))
+        writer = root / "writer"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(writer)], check=True)
+        env = dict(
+            os.environ,
+            GIT_AUTHOR_NAME="Fixture",
+            GIT_AUTHOR_EMAIL="fixture@example.invalid",
+            GIT_COMMITTER_NAME="Fixture",
+            GIT_COMMITTER_EMAIL="fixture@example.invalid",
+            GIT_CONFIG_GLOBAL="/dev/null",
+            GIT_CONFIG_NOSYSTEM="1",
+        )
+
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-C", str(writer), *args], env=env, stderr=subprocess.DEVNULL
+            ).decode().strip()
+
+        def write(files):
+            for name, text in files.items():
+                (writer / name).parent.mkdir(parents=True, exist_ok=True)
+                (writer / name).write_text(text)
+            git("add", ".")
+
+        write({"Math/Old.lean": "old\n", "AGENTS.md": "agents\n"})
+        git("commit", "-qm", "base")
+        base = git("rev-parse", "HEAD")
+        files17 = files17 or {"AGENTS.md": "approved agents\n", "Math/A.lean": "a\n"}
+        files18 = {"Math/B.lean": "b\n", **({"scripts/x.py": "x\n"} if native_restricted else {})}
+        heads = {}
+        for number, files in ((17, files17), (18, files18)):
+            git("checkout", "-q", base)
+            git("checkout", "-qb", f"pr{number}")
+            write(files)
+            git("commit", "-qm", f"member {number}")
+            heads[number] = git("rev-parse", "HEAD")
+        git("checkout", "-q", base)
+        git("checkout", "-qb", "chain")
+        sources = {17: "team/Execution", 18: "forgejo/team/Math@41" if native_restricted else "team/Execution"}
+        for number, files in commits or ((17, files17), (18, files18)):
+            if number == 18 and repair_restricted:
+                files = {**files, "AGENTS.md": "repaired agents\n"}
+            write(files)
+            git("commit", "-qm", f"member {number}\n\nSource-PR: {sources[number]}#{number}\nAccepted-Head: {heads[number]}")
+        head, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+        workspace = root / "job"
+        workspace.mkdir()
+        subprocess.run(
+            ["git", "clone", "-q", "--bare", "--mirror", str(writer), str(workspace / ".ci-source.git")],
+            check=True, env=env,
+        )
+        members = (
+            cc.Member(17, heads[17], config.execution),
+            cc.Member(18, heads[18], config.source if native_restricted else config.execution),
+        )
+        req = replace(request(config), head=head, base=base, tree=tree, members=members)
+        return req, config, workspace, heads, base
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+
+    def approve(self, req, config, workspace, *, feed, admins=(5,)):
+        checked = []
+
+        def administrator(actor):
+            checked.append(actor)
+            return actor in admins
+
+        approvals = feed if callable(feed) else (lambda: feed)
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = cw.member_scope_approval(
+                req, config, context(req, config), workspace,
+                approvals=approvals, administrator=administrator, lean_root="Math",
+            )
+        return result, checked
+
+    def test_an_admin_approval_of_the_exact_member_head_approves_its_restricted_paths(self):
+        req, config, workspace, heads, base = self.chain()
+        record = {"pr": 17, "actor_id": 5, "head_sha": heads[17], "merge_base_sha": base}
+        self.assertEqual(self.approve(req, config, workspace, feed=[record]), ({"SOURCE_SCOPE_APPROVED": "1"}, [5]))
+
+    def test_missing_stale_or_non_admin_approvals_never_approve(self):
+        req, config, workspace, heads, base = self.chain()
+        record = {"pr": 17, "actor_id": 5, "head_sha": heads[17], "merge_base_sha": base}
+        cases = {
+            "no approval": [],
+            "another PR": [{**record, "pr": 18}],
+            "an older head": [{**record, "head_sha": heads[18]}],
+            "another merge base": [{**record, "merge_base_sha": heads[18]}],
+            "an extra field": [{**record, "paths": ["AGENTS.md"]}],
+            "two approvals": [record, {**record, "actor_id": 6}],
+        }
+        for name, feed in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.approve(req, config, workspace, feed=feed)[0], REFUSED)
+        self.assertEqual(self.approve(req, config, workspace, feed=[record], admins=())[0], REFUSED)
+
+        def unavailable():
+            raise OSError("feed down")
+
+        unknown = {"SOURCE_SCOPE_APPROVAL_UNAVAILABLE": "1"}
+        self.assertEqual(self.approve(req, config, workspace, feed=unavailable)[0], unknown)
+        self.assertEqual(self.approve(req, config, workspace, feed={"scope_approvals": [record]})[0], unknown)
+
+        def failing(actor):
+            raise EvidenceUnavailable("permission read failed")
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                cw.member_scope_approval(req, config, context(req, config), workspace,
+                                         approvals=lambda: [record], administrator=failing, lean_root="Math"),
+                unknown,
+            )
+
+    def test_another_members_commit_never_borrows_the_approval(self):
+        # A repair that adds an approved path to another member's commit is not approved.
+        req, config, workspace, heads, base = self.chain(repair_restricted=True)
+        records = [
+            {"pr": 17, "actor_id": 5, "head_sha": heads[17], "merge_base_sha": base},
+            {"pr": 18, "actor_id": 5, "head_sha": heads[18], "merge_base_sha": base},
+        ]
+        self.assertEqual(self.approve(req, config, workspace, feed=records)[0], REFUSED)
+
+    def test_the_member_commit_must_carry_the_approved_content(self):
+        req, config, workspace, heads, base = self.chain(
+            commits=((17, {"AGENTS.md": "changed in the batch\n", "Math/A.lean": "a\n"}), (18, {"Math/B.lean": "b\n"})))
+        record = {"pr": 17, "actor_id": 5, "head_sha": heads[17], "merge_base_sha": base}
+        self.assertEqual(self.approve(req, config, workspace, feed=[record])[0], REFUSED)
+
+    def test_lake_configuration_and_pathspec_like_names_are_checked_literally(self):
+        files = {"lakefile.toml": "x\n", "Math/A.lean": "a\n"}
+        req, config, workspace, heads, base = self.chain(files17=files)
+        record = {"pr": 17, "actor_id": 5, "head_sha": heads[17], "merge_base_sha": base}
+        self.assertEqual(self.approve(req, config, workspace, feed=[record])[0], REFUSED)
+        # A name Git would read as a pattern is compared as itself: an edited `docs/[ab].md` is caught.
+        files = {"docs/[ab].md": "approved\n", "docs/a.md": "a\n"}
+        req, config, workspace, heads, base = self.chain(
+            files17=files, commits=((17, {"docs/[ab].md": "edited\n", "docs/a.md": "a\n"}),))
+        req = replace(req, members=(req.members[0],))
+        record = {"pr": 17, "actor_id": 5, "head_sha": heads[17], "merge_base_sha": base}
+        self.assertEqual(self.approve(req, config, workspace, feed=[record])[0], REFUSED)
+
+    def test_a_native_member_is_never_approved(self):
+        req, config, workspace, heads, base = self.chain(native_restricted=True)
+        records = [
+            {"pr": 17, "actor_id": 5, "head_sha": heads[17], "merge_base_sha": base},
+            {"pr": 18, "actor_id": 5, "head_sha": heads[18], "merge_base_sha": base},
+        ]
+        self.assertEqual(self.approve(req, config, workspace, feed=records)[0], REFUSED)
+
+    def test_a_candidate_without_restricted_paths_reads_no_approval(self):
+        req, config, workspace, heads, base = self.chain(
+            commits=((18, {"Math/B.lean": "b\n"}),))
+        req = replace(req, members=(req.members[1],))
+
+        def unread():
+            raise AssertionError("the feed is read only for restricted paths")
+
+        self.assertEqual(self.approve(req, config, workspace, feed=unread), ({}, []))
 
 
 class NativeGuard(unittest.TestCase):
@@ -1077,36 +1483,21 @@ class ShippedWorkflow(unittest.TestCase):
         self.assertLess(steps.index(step), next(i for i,s in enumerate(steps) if s.get("id") == "build"))
         self.assertIn('repair-cache-get.sh pr "$REPAIR_HEAD" "$REPAIR_BASE"', step["run"])
 
-    def test_warm_staging_tree_is_hidden_from_trusted_setup_and_sealed_last(self):
-        steps = self.value["jobs"]["sandboxed-build"]["steps"]
-        names = [step.get("name") for step in steps]
-        prepare = self.step("Prepare this batch's staging tree from its previous attempt")
-        join = self.step("Join this batch's previous staging tree")
-        keep = self.step("Keep this batch's staging tree for its next attempt")
-        for step in (prepare, join, keep):
-            self.assertIs(step["continue-on-error"], True)  # optional: never fails or skips the build
-            self.assertNotIn("TOKEN", str(step))
-            self.assertNotIn("secrets.", str(step))
-        self.assertIn("env.SOURCE_CANDIDATE == 'true' && env.IS_BATCH == 'true'", prepare["if"])
-        # Prepare follows the last normalisation; trusted setup then runs before the kept tree joins.
-        self.assertEqual(names.index(prepare["name"]),
-                         names.index("Prepare and record the tested integration (frozen batches unchanged)") + 1)
-        for trusted in ("Fetch Mathlib with the (bump-validated) config (network, no token; no PR code)",
-                        "Restore source candidate repair outputs",
-                        "Build the trusted environment-lint driver (before any candidate code runs)"):
-            self.assertLess(names.index(trusted), names.index(join["name"]))
-        self.assertEqual(names.index(join["name"]) + 1, names.index("Build exact candidate under bwrap, offline"))
-        self.assertEqual(steps[-1], keep)
-        self.assertIn("!cancelled()", keep["if"])
-        self.assertIn("steps.sandbox_build.outcome", keep["if"])
+    def test_staging_never_reuses_a_previous_attempts_tree(self):
+        # The kept-tree steps (Tools #311, 20 Nov 2026) never activated: renaming the kept build out
+        # of the disk's mount into the bind-mounted pr/.lake fails with EXDEV, yet the base cache fetch
+        # was skipped. Every staging attempt now restores and builds in a fresh pr/.lake.
+        text = (self.root / ".github/workflows/pr-build.yml").read_text()
+        for marker in ("warm_tree.py", "WARM_TREE", "WARM_VOLUME", "WARM_ACTIVE"):
+            self.assertNotIn(marker, text)
         fetch = self.step("Fetch ${{ inputs.lean_root }}'s own oleans from the Lake cache (network, no token; no PR code)")
-        self.assertIn("env.WARM_TREE != '1'", fetch["if"])
-        self.assertNotIn("WARM", self.step("Restore source candidate repair outputs")["if"])
+        self.assertEqual(fetch["if"], "${{ env.INFRA != '1' && env.TAUCETI_CACHE_ENABLED == '1' }}")
 
     def test_source_publication_and_finalizer_use_separate_trusted_control_capacity(self):
         control = ("${{ inputs.source_candidate_enabled && fromJSON(inputs.source_candidate_control_runner) || "
                    "inputs.fleet_routing && (github.event_name == 'repository_dispatch' && "
-                   "github.event.action == 'tauceti-bors-staging') && fromJSON(inputs.control_runner) || 'ubuntu-24.04' }}")
+                   "(github.event.action == 'tauceti-bors-staging' || github.event.action == 'tauceti-bors-attested')) "
+                   "&& fromJSON(inputs.control_runner) || 'ubuntu-24.04' }}")
         jobs = self.value["jobs"]
         self.assertEqual(jobs["finalize-merge-group-build"]["runs-on"], control)
         publisher = jobs["publish-merge-group-cache"]
@@ -1131,8 +1522,8 @@ class ShippedWorkflow(unittest.TestCase):
 
     def test_cache_staging_is_skipped_only_for_per_pr_source_requests(self):
         step = self.step("Configure the Lake artifact cache (no-op unless the public endpoints are set)")
-        shell = step["run"].replace("${{ env.IS_BATCH }}", "true")
-        shell = re.sub(r"\$\{\{.*?\}\}", "Math", shell)
+        shell = step["run"]
+        self.assertNotIn("${{", shell)
         endpoints = {
             "PUBLIC_ARTIFACT_ENDPOINT": "https://cache.example/a",
             "PUBLIC_REVISION_ENDPOINT": "https://cache.example/r",
@@ -1160,7 +1551,7 @@ class ShippedWorkflow(unittest.TestCase):
                     for key, value in os.environ.items()
                     if not key.startswith(("CI_SOURCE_", "SOURCE_CANDIDATE", "TAUCETI_CACHE_"))
                 }
-                env.update(endpoints, **extra, GITHUB_ENV=str(github_env))
+                env.update(endpoints, **extra, GITHUB_ENV=str(github_env), IS_BATCH="true", LEAN_ROOT="Math")
                 child = subprocess.run(
                     ["bash", "-euo", "pipefail", "-c", shell], cwd=directory, env=env, capture_output=True, text=True
                 )
@@ -1171,7 +1562,7 @@ class ShippedWorkflow(unittest.TestCase):
         shell = self.step("Resolve PR head")["run"]
         # Non-source expressions are irrelevant in the selected branch. If the
         # source branch accidentally falls through, the failing stubs expose it.
-        shell = re.sub(r"\$\{\{.*?\}\}", "legacy-unreachable", shell)
+        self.assertNotIn("${{", shell)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             package = root / "tauceti_tools"
@@ -1187,6 +1578,8 @@ class ShippedWorkflow(unittest.TestCase):
             env = dict(
                 os.environ,
                 SOURCE_CANDIDATE="true",
+                LEAN_ROOT="Math",
+                ROADMAP_DIR="MathRoadmap",
                 RUNNER_TEMP=str(root),
                 GITHUB_OUTPUT=str(root / "out"),
                 GITHUB_ENV=str(root / "env"),
@@ -1201,9 +1594,7 @@ class ShippedWorkflow(unittest.TestCase):
     def test_source_executable_pin_mode_is_a_decided_rejection_even_with_unchanged_blob(self):
         shell = self.step("Scope guard — allow ${{ inputs.lean_root }} sources and validated pins")["run"]
         shell = shell[shell.index("pins_changed=0") : shell.index('if [ "$pins_changed" = "1" ]')]
-        shell = shell.replace("${{ steps.pr.outputs.mergebase }}", "base").replace(
-            "${{ steps.pr.outputs.sha }}", "head"
-        )
+        self.assertNotIn("${{", shell)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "gate/scripts").mkdir(parents=True)
@@ -1219,7 +1610,8 @@ class ShippedWorkflow(unittest.TestCase):
                     child = subprocess.run(
                         ["bash", "-euo", "pipefail", "-c", "pins_known=1\n" + shell],
                         cwd=root,
-                        env=dict(os.environ, SOURCE_CANDIDATE="true", PIN_MODE=mode, GITHUB_ENV=str(output)),
+                        env=dict(os.environ, SOURCE_CANDIDATE="true", PIN_MODE=mode, GITHUB_ENV=str(output),
+                                 SCOPE_MERGEBASE="base", SCOPE_HEAD="head"),
                         capture_output=True,
                         text=True,
                     )
@@ -1255,15 +1647,7 @@ class ShippedWorkflow(unittest.TestCase):
 
     def test_source_restricted_paths_cannot_inherit_a_legacy_bors_waiver(self):
         shell = self.step("Report build and bump-guard statuses to the PR head commit")["run"]
-        values = {
-            "env.SCOPE_OK": "1",
-            "env.PINS_KNOWN": "1",
-            "env.OUT_OF_SCOPE": "1",
-            "env.IS_BATCH": "true",
-            "steps.build.outcome": "success",
-            "inputs.lean_root": "Math",
-        }
-        shell = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda match: values.get(match[1], ""), shell)
+        self.assertNotIn("${{", shell)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "gate/scripts").mkdir(parents=True)
@@ -1277,6 +1661,12 @@ class ShippedWorkflow(unittest.TestCase):
                 OUT_OF_SCOPE="1",
                 SCOPE_OK="1",
                 SOURCE_SIZE_POLICY_COMPLETE="1",
+                PINS_KNOWN="1",
+                LEAN_ROOT="Math",
+                STATUS_SHA="", STATUS_PR="", STATUS_BASE_REF="",
+                SOURCE_FETCH_OUTCOME="", IMPORT_HEADERS_OUTCOME="", DOT_NOTATION_OUTCOME="",
+                SANDBOX_BUILD_OUTCOME="success", BUILD_OUTCOME="success",
+                SHIM_COVERAGE_OUTCOME="", SHIM_EXPIRY_OUTCOME="",
                 RAW_HEAD="a" * 40,
                 CAPTURED_BASE="b" * 40,
                 CANDIDATE_MODE="frozen-candidate",
@@ -1289,7 +1679,16 @@ class ShippedWorkflow(unittest.TestCase):
                 ["bash", "-euo", "pipefail", "-c", shell], cwd=root, env=env, capture_output=True, text=True
             )
             self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
-            self.assertIn("scope-state=failure\n", output.read_text())
+            # Restricted paths with no recorded refusal (member-policy unfinished) are retried.
+            self.assertIn("scope-state=infrastructure\n", output.read_text())
+            for flag, state in (("SOURCE_SCOPE_REFUSED", "failure"), ("SOURCE_SCOPE_APPROVED", "success")):
+                output.unlink()
+                child = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", shell], cwd=root, env={**env, flag: "1"},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+                self.assertIn(f"scope-state={state}\n", output.read_text())
 
     def test_source_scope_reports_its_own_policy_independently_of_publication_outages(self):
         shell = self.step("Report build and bump-guard statuses to the PR head commit")["run"]

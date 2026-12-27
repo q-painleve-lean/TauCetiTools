@@ -62,6 +62,12 @@ RUN_LOOKBACK = dt.timedelta(hours=7)
 # busy times some fifty PRs are touched in ten minutes, which one at a time would barely keep up with.
 # Only different PRs overlap; each label update is checkpointed before proceeding.
 PARALLEL = 4
+# Seconds a shared-evidence batch may spend on background rechecks (PRs dirtied only by a main
+# move, an expired decision or the rotating repair) once its PRs with their own activity are done.
+# The batch then stops, deferred, so the next one starts sooner and a fresh review or push waits
+# less for its label; the retained background work resumes there. Raise it to the batch budget to
+# turn the cap off. Full sweeps (--all-open) are not capped.
+BACKGROUND_SECONDS = 180
 
 
 def log(msg):
@@ -208,6 +214,26 @@ def touched_by_runs(since: str, heads: dict[str, list[int]], completed=None) -> 
     return prs
 
 
+MAIN_REF_RETRY_DELAYS = (5, 15, 30)
+
+
+def read_main_ref(shared, deadline):
+    """Read main's ref, waiting out a coverage miss instead of ending the batch.
+
+    Every assessment needs this one read, and a miss has just asked the service to
+    repair the resource, so a later attempt can succeed.
+    """
+    for delay in (*MAIN_REF_RETRY_DELAYS, None):
+        try:
+            return shared.main_ref()
+        except Unavailable as exc:
+            if (delay is None or exc.reason not in {'coverage_refs', 'main_ref_coverage'}
+                    or time.monotonic() + delay >= deadline):
+                raise
+            log(f"main ref: {exc}; retrying in {delay}s")
+            time.sleep(delay)
+
+
 def load_progress(path, since):
     """Load a validated checkpoint, or start at the fallback window boundary.
 
@@ -314,6 +340,10 @@ def load_progress(path, since):
                 raise ValueError('Invalid pending PRs')
             for number in numbers:
                 state['first_pending'].setdefault(str(number), active['started_at'])
+        # Pending PRs found by their own activity; only exempts them from the background cap.
+        fresh = active.get('fresh', [])
+        active['fresh'] = [n for n in dict.fromkeys(fresh) if n in set(active['pending'])] \
+            if isinstance(fresh, list) and all(type(n) is int for n in fresh) else []
     return state
 
 
@@ -346,9 +376,12 @@ def main(argv=None):
     ap.add_argument("--self-tested-limit", type=int, default=100, help="maximum priority assessments in one batch")
     ap.add_argument("--budget-seconds", type=int, default=2400, help="stop starting work before this batch duration")
     ap.add_argument("--all-open", action="store_true", help="checkpoint a complete open-PR sweep without workflow-history discovery")
+    ap.add_argument("--background-seconds", type=int, default=BACKGROUND_SECONDS,
+                    help="stop starting background rechecks this long after the PRs with their own activity are done")
     args = ap.parse_args(argv)
-    if any(number <= 0 for number in args.pr) or args.self_tested_limit <= 0 or args.budget_seconds <= 0:
-        ap.error('PR numbers, self-tested limit and budget must be positive')
+    if (any(number <= 0 for number in args.pr) or args.self_tested_limit <= 0 or args.budget_seconds <= 0
+            or args.background_seconds <= 0):
+        ap.error('PR numbers, self-tested limit and budgets must be positive')
     try:
         state = load_progress(args.state_in, args.since)
     except (OSError, ValueError, KeyError, TypeError):
@@ -368,6 +401,9 @@ def main(argv=None):
     lock = core.transport.decision_lock
     deadline = time.monotonic() + args.budget_seconds
     priority_observed = False
+    # PRs with their own activity in this batch; None when the batch does not tell them apart
+    # (no shared evidence, or a full sweep), and then background work is not capped.
+    fresh = None
     try:
         if state['blocked_until'] > time.time():
             return deferred(f"quota hold until epoch {state['blocked_until']}")
@@ -420,13 +456,34 @@ def main(argv=None):
             return deferred('batch time budget reached before discovery')
         if core.transport.shared_evidence is not None:
             discovered = iso(dt.datetime.now(dt.timezone.utc))
-            dirty = discovery.discover(core.transport.shared_evidence.state, state, core.transport.policy,
-                                       full=args.all_open and state['active'] is None)
+            retained = set((state['active'] or {}).get('pending', [])) | set(map(int, state['retry']))
+            observed = (state.get('shared_discovery') or {}).get('revision')
+            direct, broad = discovery.discover(core.transport.shared_evidence.state, state,
+                                               core.transport.policy,
+                                               full=args.all_open and state['active'] is None)
+            log(f"discovered: {len(direct)} PRs with their own activity; {len(broad)} by broad invalidation")
             active = state['active'] or dict(started_at=discovered, pending=[], completed={})
-            active['pending'] = list(dict.fromkeys(args.pr + active['pending'] + dirty
+            # PRs with their own new activity (a review, a build result, a push, a comment)
+            # move ahead of retained work: after a main move the retained queue holds every
+            # open PR, and draining it takes several batches.
+            active['pending'] = list(dict.fromkeys(args.pr + direct + active['pending'] + broad
                                                   + sorted(map(int, state['retry']))))
             active['started_at'] = discovered
             state['active'] = active
+            if not args.all_open:
+                # Fresh PRs a stopped batch left unassessed stay fresh.
+                fresh = set(args.pr) | set(direct) | set(active.get('fresh', []))
+            # A number with new activity in this boundary stays: the inventory may predate it.
+            dropped = discovery.stale(core.transport.shared_evidence.state, state,
+                                      retained - set(direct) - set(args.pr), observed)
+            if dropped:
+                log(f"dropped {len(dropped)} retained numbers that are not open PRs: {dropped}")
+                active['pending'] = [n for n in active['pending'] if n not in set(dropped)]
+                for key in map(str, dropped):
+                    for field in ('retry', 'first_pending', 'decisions', 'comparisons'):
+                        state[field].pop(key, None)
+            if fresh is not None:
+                active['fresh'] = [n for n in active['pending'] if n in fresh]
         elif state['active'] is None:
             started = iso(dt.datetime.now(dt.timezone.utc))
             since = iso(dt.datetime.fromisoformat(state['watermark'].replace('Z', '+00:00')) - dt.timedelta(minutes=2))
@@ -463,29 +520,78 @@ def main(argv=None):
             # Main is shared by every ordinary readiness assessment. Establish
             # it once before dispatch, rather than probing the same cold
             # resource separately for every pending PR.
-            core.transport.shared_evidence.main_ref()
+            read_main_ref(core.transport.shared_evidence, deadline)
         stop, failures, deferred_evidence = [], [], []
+        # Background work runs until the batch deadline, or, when capped, until
+        # --background-seconds after the last fresh PR's assessment ends.
+        background = dict(deadline=deadline)
+        fresh_left = set(ordered) & fresh if fresh is not None else set()
+
+        def fresh_done(number=None):
+            """Start the background cap once no fresh PR remains. Callers hold the lock."""
+            if fresh is None or (number is not None and number not in fresh_left):
+                return
+            fresh_left.discard(number)
+            if not fresh_left:
+                now = time.monotonic()
+                background['deadline'] = min(deadline, now + args.background_seconds)
+                log(f"fresh PRs done {args.budget_seconds - (deadline - now):.0f}s into the batch; "
+                    f"background rechecks for at most {background['deadline'] - now:.0f}s")
+
+        with lock:
+            fresh_done()
+
+        def transport_wait():
+            """Seconds until the shared service's transport hold lapses, or None without one."""
+            shared = core.transport.shared_evidence
+            if shared is None:
+                return None
+            return max(0.0, shared.state.transport_hold - time.monotonic())
 
         def one(number):
-            if stop:
-                return
-            if time.monotonic() >= deadline:
-                stop.append(('budget', 'batch time budget reached'))
-                return
-            failed = False
-            checked_from = iso(dt.datetime.now(dt.timezone.utc))
             try:
-                labels.reconcile(str(number))
-            except (core.RateLimited, Deferred) as exc:
-                stop.append(('quota', str(exc)))
-                return
-            except (Unavailable, PreparationUnavailable) as exc:
-                deferred_evidence.append(number)
-                log(f'PR #{number}: {exc}; pending repair retained')
-                return
-            except Exception as exc:
-                failed = True
-                log(f"PR #{number}: label reconciliation failed: {exc}")
+                assess(number)
+            finally:
+                with lock:
+                    fresh_done(number)
+
+        def assess(number):
+            while True:
+                if stop:
+                    return
+                if time.monotonic() >= deadline:
+                    stop.append(('budget', 'batch time budget reached'))
+                    return
+                if number not in fresh_left and time.monotonic() >= background['deadline']:
+                    stop.append(('budget', 'background recheck budget reached'))
+                    return
+                failed = False
+                checked_from = iso(dt.datetime.now(dt.timezone.utc))
+                try:
+                    labels.reconcile(str(number))
+                except (core.RateLimited, Deferred) as exc:
+                    stop.append(('quota', str(exc)))
+                    return
+                except (Unavailable, PreparationUnavailable) as exc:
+                    wait = transport_wait() if getattr(exc, 'reason', '').startswith('transport_') else None
+                    if wait is not None:
+                        # One failed request holds the shared service for 30 seconds. Without
+                        # waiting, every remaining PR fails at once on the hold and the whole
+                        # batch ends having assessed nothing.
+                        limit = deadline if number in fresh_left else background['deadline']
+                        if time.monotonic() + wait >= limit:
+                            stop.append(('transport', str(exc)))
+                            return
+                        log(f'PR #{number}: {exc}; retrying after the {wait:.0f}s transport hold')
+                        time.sleep(wait)
+                        continue
+                    deferred_evidence.append(number)
+                    log(f'PR #{number}: {exc}; pending repair retained')
+                    return
+                except Exception as exc:
+                    failed = True
+                    log(f"PR #{number}: label reconciliation failed: {exc}")
+                break
             with lock:
                 key = str(number)
                 if failed:
@@ -507,6 +613,8 @@ def main(argv=None):
                                 state['comparisons'].pop(key, None)
                 active['completed'][key] = checked_from
                 active['pending'].remove(number)
+                if number in active.get('fresh', ()):
+                    active['fresh'].remove(number)
                 save_progress(output, state)
 
         with ThreadPoolExecutor(max_workers=PARALLEL) as pool:

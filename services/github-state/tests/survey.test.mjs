@@ -13,6 +13,7 @@ test('Python fallback and TypeScript projection agree on 240 changing histories 
   assert.deepEqual(facts.summarize(c.issues,c.reviews),c.expected);
   assert.deepEqual(facts.targetFocuses(c.row.body),c.focuses);
   assert.equal(facts.inScope(c.row,c.scope,c.skip),c.included);
+  for(const [name,key] of Object.entries(c.label_keys)) assert.equal(facts.roadmapLabelKey(name),key);
  }
 });
 
@@ -58,6 +59,19 @@ test('old coordination comments and cached fragments do not project claims',()=>
  const body='<!--tauceti-review-in-progress '+JSON.stringify({head:'a'.repeat(40),expires_at:9999999999,providers:['claude']})+'-->';
  assert.equal('markers' in facts.summarize([{body}],[]),false);
  assert.equal('markers' in facts.summarizeFragments([{meta:null,rebase_heads:[],marker:{head:'a'.repeat(40),expires_at:9999999999}}],[]),false);
+});
+
+test('the facts name the account that posted the selected board, and none for an index built before the field',()=>{
+ const board=(id,updated,login)=>({id,updated_at:updated,user:{login},body:'<!--tauceti-scoreboard--> <!--tauceti-meta:v1 '+JSON.stringify({head_sha:'a'.repeat(40),states:{reuse:'green'},submitted_by:'claimed'})+'-->'});
+ const older=board('1','2026-11-16T10:00:00Z','Reviewer'),newer=board('2','2026-11-16T11:00:00Z','outsider');
+ assert.equal(facts.summarize([older,newer],[]).meta_author,'outsider');
+ assert.equal(facts.summarize([newer,older],[]).meta_author,'outsider');
+ assert.equal(facts.summarize([older],[]).meta_author,'Reviewer');
+ assert.equal(facts.issueFragment({id:'3',body:'no board',user:{login:'x'}}).author,null);
+ const {author,...legacy}=facts.issueFragment(newer);
+ assert.equal(author,'outsider');
+ assert.equal(facts.summarizeFragments([legacy],[]).meta_author,null);
+ assert.equal(facts.summarizeFragments([],[]).meta_author,null);
 });
 
 test('scoreboard selection is independent of comment order (the parity fixture checks it against Python)',()=>{

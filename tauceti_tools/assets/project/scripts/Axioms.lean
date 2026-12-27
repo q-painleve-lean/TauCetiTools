@@ -9,6 +9,9 @@ user theorems. Ownership comes from each module's `constNames`, before the axiom
 uses merged constants. Reserved auxiliaries with no explicit source declaration are exempt.
 
 Every TauCeti declaration must depend only on `propext`, `Classical.choice`, and `Quot.sound`.
+Every deferred reference in a TauCeti Verso docstring (a name declared later in its module, see
+`DocReferences`) must resolve. Deferred `{forward_lean}` terms are checked by the environment lint
+instead.
 This catches `sorry`/`admit`, native-decision axioms, and custom axioms, including private
 ones and dependencies reached through imports. Enumerating sources includes the empty
 root and orphan modules. `--duplicates-only` isolates the ownership fixtures.
@@ -201,6 +204,15 @@ def isMatchCongrEqn (matchers : NameMap Nat) (name : Name) : Bool := Id.run do
   let some numAlts := matchers.find? parent | return false
   return 0 < idx && idx ≤ numAlts
 
+/-- The functional induction principle of the packed `_unary` or `_mutual` definition behind a
+well-founded definition `f`: `f._unary.induct` or `f._mutual.induct`. Since v4.38 Lean realizes it
+on demand, together with the reserved `f.induct`, in every module that needs `f.induct`, so two
+modules can each own a copy. It is exempt only when `f.induct` is itself a reserved name. -/
+def isFunIndPackedAux (env : Environment) (name : Name) : Bool := Id.run do
+  let .str (.str parent packed) "induct" := name | return false
+  unless packed == "_unary" || packed == "_mutual" do return false
+  return isReservedName env (.str parent "induct")
+
 /-- Inspect the per-module data, not `env.constants`, which has already merged equal theorems.
 All mmap-backed names stay inside `withImportModules`' callback. -/
 def check (env : Environment) (localModules : NameSet) : IO UInt32 := do
@@ -238,7 +250,8 @@ def check (env : Environment) (localModules : NameSet) : IO UInt32 := do
   let mut bad := 0
   for (name, previous, mod) in collisions do
     if !explicitNames.contains name &&
-        (isReservedName env name || isMatchCongrEqn matchers name) then continue
+        (isReservedName env name || isMatchCongrEqn matchers name ||
+          isFunIndPackedAux env name) then continue
     IO.eprintln s!"duplicate-declarations: {name} is declared in both {previous} and {mod}"
     bad := bad + 1
   if bad != 0 then
@@ -265,6 +278,7 @@ structure Owner where
   module : Name
   localModule : Bool
   safeDefinition : Bool
+  constructor : Bool := false
 
 structure NameScan where
   pending : Array Name
@@ -275,15 +289,36 @@ structure NameScan where
   parents : Std.HashSet Name := {}
   /-- Alternative counts of matchers that are local or the parent of a local name. -/
   matchers : NameMap Nat := {}
+  /-- For each well-founded recursive definition that is local or the parent of a local name,
+  the module whose `WF.eqnInfoExt` entry describes it and the entry's clique (`declNames`).
+  Only an entry from the module that declares the definition is kept, as Lean's lookup does. -/
+  wfInfo : NameMap (Name × Array Name) := {}
+  /-- The same from `Structural.eqnInfoExt`. -/
+  structuralInfo : NameMap (Name × Array Name) := {}
+  /-- Sparse `casesOn` auxiliaries that are local or the parent of a local name, with the
+  declaring module whose sparse `casesOn` info entry describes them. -/
+  sparseCasesOn : NameMap Name := {}
+  /-- Every name in `collisions`. -/
+  colliding : NameSet := {}
   /-- Each colliding name with its earlier and later owner. -/
   collisions : Array (Name × Name × Name) := #[]
+
+/-- The entries an extension named `extName` stored in `data`, with the last-entry precedence of
+Lean's importer. `α` must be the extension's entry type. -/
+def moduleEntriesNamed (α : Type) (extName : Name) (data : ModuleData) : Array α :=
+  match data.entries.findRev? (·.1 == extName) with
+  | some (_, entries) => unsafe unsafeCast entries
+  | none => #[]
 
 /-- Same exact extension-name lookup, last-entry precedence and typed interpretation as Lean's importer. -/
 def moduleEntries {α β σ : Type} [Inhabited σ]
     (ext : PersistentEnvExtension α β σ) (data : ModuleData) : Array α :=
-  match data.entries.findRev? (·.1 == ext.name) with
-  | some (_, entries) => unsafe unsafeCast entries
-  | none => #[]
+  moduleEntriesNamed α ext.name data
+
+/-- The extension behind `Lean.Meta.getSparseCasesOnInfoCore`. It is private to its module, so it
+is found by its private name; its entries are `Name × Meta.SparseCasesOnInfo`. -/
+def sparseCasesOnInfoExtName : Name :=
+  mkPrivateNameCore `Lean.Meta.Constructions.SparseCasesOn `Lean.Meta.sparseCasesOnInfoExt
 
 /-- Load one module's parts, without constructing an imported environment. -/
 def readParts (mod : Name) : IO (Array (ModuleData × CompactedRegion)) := do
@@ -316,20 +351,47 @@ def scanModule (mod : Name) (localModule : Bool) (parts : Array (ModuleData × C
     if !localModule && !scan.owners.contains name && !scan.parents.contains name then continue
     let (name, names) := (ownName name).run scan.ownedNames
     scan := { scan with ownedNames := names }
-    if localModule then scan := { scan with parents := scan.parents.insert name.getPrefix }
+    if localModule then
+      scan := { scan with parents := scan.parents.insert name.getPrefix }
+      -- `f._unary.induct` is judged by `f.induct`, so `f` is a parent too.
+      if let .str (.str f packed) "induct" := name then
+        if packed == "_unary" || packed == "_mutual" then
+          scan := { scan with parents := scan.parents.insert f }
     if let some previous := scan.owners[name]? then
       if previous.module != mod && (localModule || previous.localModule) then
-        scan := { scan with collisions := scan.collisions.push (name, previous.module, mod) }
+        scan := { scan with collisions := scan.collisions.push (name, previous.module, mod),
+                            colliding := scan.colliding.insert name }
       if previous.localModule && !localModule then continue
     scan := { scan with owners := scan.owners.insert name {
       module := mod, localModule,
-      safeDefinition := data.constants[i]! matches .defnInfo { safety := .safe, .. } } }
+      safeDefinition := data.constants[i]! matches .defnInfo { safety := .safe, .. }
+      constructor := data.constants[i]! matches .ctorInfo _ } }
   for entry in moduleEntries (σ := List Meta.Match.Extension.Entry × Meta.Match.Extension.State)
       Meta.Match.Extension.extension data do
     if !localModule && !scan.parents.contains entry.name then continue
     let (name, names) := (ownName entry.name).run scan.ownedNames
     scan := { scan with ownedNames := names,
                         matchers := scan.matchers.insert name entry.info.numAlts }
+  -- Keep an entry only when this module declares the constant it describes (it owns it now).
+  let declaredHere (entryName : Name) : Bool :=
+    (localModule || scan.parents.contains entryName) &&
+      (scan.owners[entryName]?.map (·.module)) == some mod
+  for (entryName, info) in moduleEntries Elab.WF.eqnInfoExt.toPersistentEnvExtension data do
+    if !declaredHere entryName then continue
+    let (name, names) := (ownName entryName).run scan.ownedNames
+    let (declNames, names) := (info.declNames.mapM ownName).run names
+    scan := { scan with ownedNames := names, wfInfo := scan.wfInfo.insert name (mod, declNames) }
+  for (entryName, info) in moduleEntries Elab.Structural.eqnInfoExt.toPersistentEnvExtension data do
+    if !declaredHere entryName then continue
+    let (name, names) := (ownName entryName).run scan.ownedNames
+    let (declNames, names) := (info.declNames.mapM ownName).run names
+    scan := { scan with ownedNames := names,
+                        structuralInfo := scan.structuralInfo.insert name (mod, declNames) }
+  for (entryName, _) in moduleEntriesNamed (Name × Meta.SparseCasesOnInfo)
+      sparseCasesOnInfoExtName data do
+    if !declaredHere entryName then continue
+    let (name, names) := (ownName entryName).run scan.ownedNames
+    scan := { scan with ownedNames := names, sparseCasesOn := scan.sparseCasesOn.insert name mod }
   for (name, _) in moduleEntries declRangeExt.toPersistentEnvExtension data do
     if !localModule && !scan.owners.contains name then continue
     let (name, names) := (ownName name).run scan.ownedNames
@@ -353,16 +415,52 @@ are destroyed before returning only owned metadata and region handles to the cal
 Use Lean's suffix predicates. Other generated-name cases go through the existing checker.
 A matcher congruence equation is recognised from the scanned matcher entries. For equations we require the exact parent to be a safe definition and exclude matcher names:
 Lean.Meta.declFromEqLikeName then succeeds, and its body is exposed in the non-module audit
-so mkEqLikeNameFor returns this exact name. No dependency axiom summaries are involved. -/
+so mkEqLikeNameFor returns this exact name. No dependency axiom summaries are involved.
+
+Since v4.38 Lean also realizes these in every module that needs them, so two modules can each own a
+copy; each mirrors the reserved-name predicate the import checker applies:
+- `C.hinj` for a constructor `C` (`Lean.Meta.Injective`);
+- `p.else_eq` for a sparse `casesOn` auxiliary `p` (`Lean.Meta.Constructions.SparseCasesOnEq`);
+- `f.induct` and `f.induct_unfolding` for a safe well-founded or structural recursive `f`, and
+  `f.mutual_induct` and `f.mutual_induct_unfolding` when `f` heads a mutual clique
+  (`Lean.Meta.Tactic.FunInd.isFunInductName`);
+- `f._unary.induct` and `f._mutual.induct` when `f.induct` is one of these (`isFunIndPackedAux`).
+
+Metadata about `parent` counts only when `parent` does not itself collide and the entry comes from
+the module that declares it. -/
 def commonReservedName (scan : NameScan) (name : Name) : Bool := Id.run do
   if isMatchCongrEqn scan.matchers name then return true
+  -- Lean.Meta.Tactic.FunInd.isFunInductName, with the entries read from the scan.
+  let funInduct (parent : Name) (suffix : String) : Bool := Id.run do
+    if scan.colliding.contains parent then return false
+    let some info := scan.owners[parent]? | return false
+    unless info.safeDefinition do return false
+    let fromOwner (entry : Option (Name × Array Name)) : Option (Array Name) :=
+      match entry with
+      | some (mod, declNames) => if mod == info.module then some declNames else none
+      | none => none
+    let wf := fromOwner (scan.wfInfo.find? parent)
+    let structural := fromOwner (scan.structuralInfo.find? parent)
+    if suffix == "induct" || suffix == "induct_unfolding" then
+      return wf.isSome || structural.isSome
+    if suffix == "mutual_induct" || suffix == "mutual_induct_unfolding" then
+      if let some declNames := wf then
+        if declNames.size > 1 then return declNames[0]! == parent
+      if let some declNames := structural then
+        if declNames.size > 1 then return declNames[0]! == parent
+    return false
+  if let .str (.str f packed) "induct" := name then
+    if packed == "_unary" || packed == "_mutual" then return funInduct f "induct"
   let .str parent suffix := name | return false
   let some info := scan.owners[parent]? | return false
   if Meta.isHCongrReservedNameSuffix suffix || suffix == Meta.congrSimpSuffix then return true
   if Meta.isEqnLikeSuffix suffix && info.safeDefinition then
     let .str _ base := parent.eraseMacroScopes | return false
     return !base.startsWith "match_"
-  return false
+  if suffix == "hinj" then return info.constructor
+  if suffix == "else_eq" then
+    return !scan.colliding.contains parent && scan.sparseCasesOn.find? parent == some info.module
+  return funInduct parent suffix
 
 /-- Scan the metadata of `modules` and their transitive imports without importing them. -/
 def scanAll (modules : Array Name) : IO NameScan := do
@@ -414,6 +512,63 @@ def reportImportCollisions (modules : Array Name) : IO Nat := do
   return reported.size
 
 end DuplicateDeclarations
+
+namespace DocReferences
+
+/-- A deferred check site, described as in `lake lint --builtin-lint`. -/
+def describeSite : Doc.DeferredCheckSite → String
+  | .decl n => s!"the docstring of `{n}`"
+  | .moduleDoc i => s!"module docstring #{i + 1}"
+
+/-- The source line of a deferred check's docstring, when the import carries it. -/
+def siteLine? (mod : Name) : Doc.DeferredCheckSite → CoreM (Option Nat)
+  | .decl n => return (← findDeclarationRanges? n).map (·.range.pos.line)
+  | .moduleDoc i => do
+    let some snippets := getVersoModuleDoc? (← getEnv) mod | return none
+    return snippets[i]?.map (·.declarationRange.pos.line)
+
+/-- Whether a deferred check elaborates a `{forward_lean}` term (the project's
+`scripts/DocRoles.lean`). The audit skips these: parsing a term needs the notation that imported
+modules register, which this import, loading no environment extensions, does not have. The
+environment lint, whose import is a full one, elaborates them (`lint-env.sh`, `LocalLint.lean`). -/
+def isTermCheck (c : Doc.DeferredCheck) : Bool :=
+  c.check.typeName == `TauCeti.PostponedTerm
+
+/-- Run the deferred checks that TauCeti's Verso docstrings recorded, such as references to
+declarations later in the same module, except `{forward_lean}` terms (`isTermCheck`). Lean
+elaborates a docstring before those declarations exist, so it records the reference instead of
+resolving it; `lake lint --builtin-lint` would resolve it later. This runs the same `Lean.Doc.DeferredCheck.run` on the environment the audit
+has already imported: no second import, and one pass over the recorded checks. Failures are
+rendered inside the callback, like every other imported name. -/
+def check (env : Environment) : IO UInt32 := do
+  let modules := env.allImportedModuleNames
+  let mut recorded := 0
+  for i in [:modules.size] do
+    if AxiomAudit.inAuditedLib modules[i]! then
+      recorded := recorded +
+        ((Doc.deferredCheckExt.getModuleEntries env i).filter (!isTermCheck ·)).size
+  let ctx : Core.Context := { fileName := "<doc-references>", fileMap := default }
+  let report : CoreM Nat := do
+    let failures ← Doc.DeferredCheck.run AxiomAudit.inAuditedLib
+      (shouldCheck := fun c => pure !isTermCheck c)
+    for (mod, c, msg) in failures do
+      let file := (System.mkFilePath (mod.components.map toString)).withExtension "lean"
+      let line := match ← siteLine? mod c.site with
+        | some l => s!":{l}"
+        | none => ""
+      let context := if c.sourceString.isEmpty then "" else s!" ({c.sourceString})"
+      IO.eprintln s!"{file}{line}: error: in {describeSite c.site}{context}: {← msg.toString}"
+    return failures.size
+  let (failed, _) ← report.toIO ctx { env }
+  if failed == 0 then
+    IO.println s!"doc-references: resolved {recorded} deferred docstring references in TauCeti \
+      modules."
+    return 0
+  IO.eprintln s!"doc-references: {failed} of {recorded} deferred docstring references do not \
+    resolve. Fix the name, or declare it before the docstring and use an ordinary role."
+  return 1
+
+end DocReferences
 
 namespace ShadowAudit
 
@@ -469,7 +624,8 @@ Byte integrity alone does not establish proof correctness.
 
 `withImportModules` keeps mmap-backed names alive through both checks and frees the
 regions before returning an exit code. Render every imported name inside the callback.
-The ownership and axiom checks both run and report, and the exit status fails if either fails.
+The ownership, axiom and docstring-reference checks all run and report, and the exit status
+fails if any fails.
 When the import itself fails on an incompatible duplicate, the metadata scan then reports every
 colliding declaration, not only the first; the axiom scan needs that environment, so it does not run.
 -/
@@ -487,8 +643,8 @@ def phase (name : String) : IO Unit := do
         file.putStr s!"{name}\t{timestamp.stdout.trimAscii}\n"
     catch _ => pure ()
 
-/-- Run ownership then axioms (both always, failing if either fails), or ownership alone with
-`--duplicates-only`.
+/-- Run ownership, axioms, then deferred docstring references (all always, failing if any fails),
+or ownership alone with `--duplicates-only`.
 The research-only `--shadow-inventory` prints the complete JSON module inventory and returns 0.
 `--shadow-snapshot` runs full ownership/axiom checks and emits JSON results per owner;
 `--shadow-incremental` does the same with the axiom scope from `AXIOMS_ONLY_MODULES`
@@ -529,7 +685,10 @@ def main (args : List String) : IO UInt32 := do
         let (audited, messages, _) ← Prod.fst <$> Core.CoreM.toIO (AxiomAudit.auditResults only)
           { fileName := "<axioms>", fileMap := default } { env }
         let axioms ← AxiomAudit.report only audited messages
-        return max ownership axioms) (trustLevel := 1024)
+        -- Docstring references are independent of both, so they run and report regardless.
+        phase "audit-doc-references"
+        let docs ← DocReferences.check env
+        return max (max ownership axioms) docs) (trustLevel := 1024)
   catch e =>
     IO.eprintln s!"audit-driver: {e}"
     -- `Lean.throwAlreadyImported`. The scan only adds diagnostics; the status stays a failure.

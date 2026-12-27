@@ -2,6 +2,8 @@
 
 import base64
 import copy
+import io
+import json
 import os
 import shlex
 import signal
@@ -56,6 +58,183 @@ class NativeClaims(unittest.TestCase):
             RepositoryIdentity(RepositoryRef(Forge("forgejo", "https://other.example"), "team/content"), 42),
         ]:
             self.assertNotEqual(key, qualified_claim_key(source, "review/7/" + "a" * 40))
+
+    def test_lease_repository_defaults_to_the_shared_one_and_keeps_the_same_key(self):
+        from tauceti_tools import claims
+
+        self.addCleanup(claims._lease_repository_ids.clear)
+        claims._lease_repository_ids.clear()
+        self.assertIs(claims.forgejo_lease_repository(self.source, self.client, {}), self.source)
+        tauceti = RepositoryIdentity(RepositoryRef(self.forge, "TauCetiProject/TauCeti"), 1)
+        self.client.repository.side_effect = lambda ref: {"id": 4, "full_name": ref.name}
+        shared = claims.forgejo_lease_repository(tauceti, self.client, {})
+        self.assertEqual(shared, RepositoryIdentity(RepositoryRef(self.forge, "TauCetiProject/tauceti-claims"), 4))
+        override = {"TAUCETI_FORGEJO_CLAIM_REPO": "taucetiproject/TAUCETI"}
+        self.assertIs(claims.forgejo_lease_repository(tauceti, self.client, override), tauceti)
+        self.client.repository.side_effect = lambda *_: copy.deepcopy(self.row)
+        claims._lease_repository_ids.clear()
+        lease = claims.forgejo_lease_repository(
+            self.source, self.client, {"TAUCETI_FORGEJO_CLAIM_REPO": " team/claims "}
+        )
+        self.assertEqual(lease, self.identity)
+        in_content = ForgejoGitClaim(
+            self.source,
+            "review/7/" + "a" * 40,
+            "worker-nonce",
+            source=self.source,
+            client=self.client,
+            token="native-token",
+            credential_origin=self.forge,
+            cache_base=self.root / "claims",
+        )
+        moved = self.claim()
+        self.assertEqual(moved.key, in_content.key)
+        self.assertEqual(moved.env["CLAIM_GIT_URL"], "https://source.example/team/claims.git")
+        self.assertNotEqual(moved.directory, in_content.directory, "each repository keeps its own private cache")
+        claims._lease_repository_ids.clear()
+        self.client.repository.side_effect = ForgeError("down")
+        with self.assertRaises(ForgeError):
+            claims.forgejo_lease_repository(self.source, self.client, {"TAUCETI_FORGEJO_CLAIM_REPO": "team/claims"})
+        for value in ("claims", "   ", "https://source.example/team/claims"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                claims.forgejo_lease_repository(self.source, self.client, {"TAUCETI_FORGEJO_CLAIM_REPO": value})
+
+    def test_an_unplaceable_lease_is_unavailable_and_never_falls_back(self):
+        from tauceti_tools import claims
+
+        self.addCleanup(claims._lease_repository_ids.clear)
+        claims._lease_repository_ids.clear()
+        self.client.repository.side_effect = ForgeError("down")
+        with patch.object(ForgejoGitClaim, "_run") as git:
+            lease = claims.forgejo_lease(
+                self.source,
+                "branch/7",
+                "worker-nonce",
+                client=self.client,
+                token="native-token",
+                credential_origin=self.forge,
+                cache_base=self.root / "claims",
+                environment={"TAUCETI_FORGEJO_CLAIM_REPO": "team/claims"},
+            )
+            self.assertIsInstance(lease, claims.UnavailableLease)
+            self.assertEqual(lease.acquire(), 2)
+            self.assertEqual(lease.command("renew"), 2)
+            self.assertFalse(lease.held)
+            self.assertEqual(lease.release(), 0)
+            git.assert_not_called()
+
+    def test_a_lease_in_the_lease_repository_never_touches_the_content_repository(self):
+        from tauceti_tools import claims
+
+        self.addCleanup(claims._lease_repository_ids.clear)
+        claims._lease_repository_ids.clear()
+        claim = claims.forgejo_lease(
+            self.source,
+            "review/7/" + "a" * 40,
+            "worker-nonce",
+            client=self.client,
+            token="native-token",
+            credential_origin=self.forge,
+            cache_base=self.root / "claims",
+            environment={"TAUCETI_FORGEJO_CLAIM_REPO": "team/claims"},
+        )
+        self.assertEqual(claim.repository_identity, self.identity)
+        self.assertEqual(claim.env["CLAIM_GIT_URL"], "https://source.example/team/claims.git")
+        calls = []
+        with patch.object(ForgejoGitClaim, "_run", side_effect=lambda verb: calls.append(verb) or 0):
+            self.assertEqual(claim.acquire(), 0)
+            claim.command("renew")
+            claim.command("release")
+        self.assertEqual(calls, ["acquire", "renew", "release"], "one claim.sh command each, all against the lease repository")
+        self.assertEqual(
+            {c.args[0].name for c in self.client.repository.call_args_list}, {"team/claims"}, "nor its API row"
+        )
+
+    def test_claim_sh_validates_peer_leases_and_keeps_forgejos_refusal(self):
+        remote = self.root / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+        env = {
+            **os.environ,
+            "CLAIM_REPO": "team/content",
+            "CLAIM_GIT_URL": "file://" + str(remote),
+            "CLAIM_GITDIR": str(self.root / "scratch.git"),
+            "TAUCETI_WORKER_ID": "this-worker",
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@t",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@t",
+        }
+
+        def claim(*args):
+            return subprocess.run(["bash", str(script_path()), *args], env=env, capture_output=True, text=True)
+
+        def plant(key, message):
+            tree = subprocess.run(
+                ["git", "-C", str(remote), "hash-object", "-t", "tree", "-w", "/dev/null"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            oid = subprocess.run(
+                ["git", "-C", str(remote), "commit-tree", tree],
+                input=message,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            subprocess.run(["git", "-C", str(remote), "update-ref", "refs/tauceti-claims/" + key, oid], check=True)
+
+        self.assertEqual(claim("acquire", "v2/live", "600").returncode, 0)
+        base = {"schema": "tauceti-claim/v1", "owner": "peer"}
+        plant("v2/empty", "")
+        plant("v2/negative", json.dumps(base | {"resource": "v2/negative", "expires_at": -1}))
+        plant("v2/float", json.dumps(base | {"resource": "v2/float", "expires_at": 2000000000.0}))
+        plant("v2/foreign", json.dumps(base | {"resource": "v2/other", "expires_at": 2000000000}))
+        for key in ("v2/empty", "v2/negative", "v2/foreign"):
+            self.assertEqual(claim("acquire", key, "600").returncode, 2, key)
+        self.assertEqual(claim("acquire", "v2/float", "600").returncode, 1, "an integral float is a valid expiry")
+        hook = remote / "hooks" / "pre-receive"
+        hook.write_text(
+            "#!/bin/sh\necho \"Forgejo: User 'bot' is not allowed to push to repository 'team/content'.\" >&2\nexit 1\n"
+        )
+        hook.chmod(0o755)
+        refused = claim("release", "v2/live")
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("is not allowed to push", refused.stderr, "a refused release keeps Forgejo's reason")
+
+    def test_missing_push_access_or_actions_is_a_loud_configuration_error(self):
+        claim = self.claim()
+        for change, needle in [
+            ({"has_actions": True}, "Actions enabled"),
+            ({"permissions": {"push": False, "pull": True}}, "cannot push"),
+        ]:
+            self.client.repository.side_effect = lambda *_, change=change: self.row | change
+            with self.subTest(change=change), patch.object(ForgejoGitClaim, "_run") as git:
+                with patch("sys.stderr", new_callable=io.StringIO) as errors:
+                    self.assertEqual(claim.acquire(), 2)
+                git.assert_not_called()
+                self.assertIn("configuration error", claim.last_error)
+                self.assertIn("claim: configuration error", errors.getvalue())
+                self.assertIn(needle, errors.getvalue())
+        self.client.repository.side_effect = lambda *_: self.row | {"permissions": {"push": True}}
+
+        def refused(verb):
+            claim._errors = b"remote: Forgejo: User 'bot' is not allowed to push to repository 'team/claims'."
+            return 2
+
+        with patch.object(ForgejoGitClaim, "_run", side_effect=refused):
+            with patch("sys.stderr", new_callable=io.StringIO) as errors:
+                self.assertEqual(claim.acquire(), 2)
+        self.assertIn("cannot push to team/claims", errors.getvalue())
+
+        def slow(verb):
+            claim._errors = b"fatal: unable to access: Operation timed out"
+            return 2
+
+        with patch.object(ForgejoGitClaim, "_run", side_effect=slow):
+            self.assertEqual(claim.acquire(), 2)
+        self.assertEqual(claim.last_error, "native claim Git transport unavailable", "an outage is not misreported")
 
     def test_origin_mismatch_fails_before_cache_or_api_work(self):
         with self.assertRaises(ValueError):
@@ -202,6 +381,31 @@ class NativeClaims(unittest.TestCase):
                     self.assertEqual(claim.acquire(), 2)
                     self.assertEqual(claim.last_error, "native claim cache setup unavailable")
                     run.assert_not_called()
+
+    def test_only_acquire_takes_the_longer_limit(self):
+        self.assertIsNone(self.claim().acquire_timeout, "other leases keep the usual limit")
+        for value in (0, 601, 1.5, True, "90"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.claim(acquire_timeout=value)
+        claim = self.claim(acquire_timeout=90)
+        limits = []
+
+        class Process:
+            pid, returncode = 0, 0
+
+            def communicate(self, timeout=None):
+                limits.append(timeout)
+                return b"", b""
+
+        with patch("tauceti_tools.claims.subprocess.Popen", return_value=Process()):
+            for verb in ("acquire", "renew", "release"):
+                self.assertEqual(claim._run(verb), 0)
+        self.assertEqual(limits, [90, 30, 30])
+        claim = self.claim()
+        limits.clear()
+        with patch("tauceti_tools.claims.subprocess.Popen", return_value=Process()):
+            claim._run("acquire")
+        self.assertEqual(limits, [30])
 
     def test_timeout_stops_children_even_after_their_pipes_are_closed(self):
         claim = self.claim()

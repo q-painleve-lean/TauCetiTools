@@ -43,6 +43,11 @@ label means "the author has been told", and labelling without commenting would
 break that: once the hold came off, the label would already claim the conflict was
 handled and it would stay silent for good.
 
+A merge queue member (`bors-staging`) is left alone the same way. The queue lands
+the head it accepted and resolves conflicts with the base itself, so telling the
+author to push would ask for commits that never land. If the queue hands the PR
+back, it removes its label, and the next run announces the conflict.
+
 Only OPEN PRs are read, so a PR closed while labelled keeps the label. That is
 accurate -- it was conflicting when it closed -- but it means a timeline has no
 closing event for that episode, which anyone measuring should allow for.
@@ -137,23 +142,45 @@ def open_prs():
         if page.get("errors"):
             raise RuntimeError(f"GitHub GraphQL errors: {page['errors']}")
         block = page["data"]["repository"]["pullRequests"]
-        for node in block["nodes"]:
-            rows.append({
-                "number": node["number"],
-                "conflicting": {"CONFLICTING": True, "MERGEABLE": False}.get(
-                    node.get("mergeable")),
-                "base": node.get("baseRefName") or "the base branch",
-                "labels": [l["name"] for l in (node.get("labels") or {}).get("nodes", [])],
-            })
-            # The nested connection is not paginated. 100 is far past anything this
-            # repo uses, but a PR that hit the cap could hide our own label from us
-            # and be commented on twice, so say so rather than fail silently.
-            if len(rows[-1]["labels"]) >= 100:
-                log(f"PR #{rows[-1]['number']} reports 100 labels; the list may be "
-                    f"truncated and its {LABEL} state unreliable")
+        rows += map(_row, block["nodes"])
         if not block["pageInfo"]["hasNextPage"]:
             return rows
         cursor = block["pageInfo"]["endCursor"]
+
+
+def _row(node):
+    row = {
+        "number": node["number"],
+        "conflicting": {"CONFLICTING": True, "MERGEABLE": False}.get(node.get("mergeable")),
+        "base": node.get("baseRefName") or "the base branch",
+        "labels": [l["name"] for l in (node.get("labels") or {}).get("nodes", [])],
+    }
+    # The nested connection is not paginated. 100 is far past anything this
+    # repo uses, but a PR that hit the cap could hide our own label from us
+    # and be commented on twice, so say so rather than fail silently.
+    if len(row["labels"]) >= 100:
+        log(f"PR #{row['number']} reports 100 labels; the list may be "
+            f"truncated and its {LABEL} state unreliable")
+    return row
+
+
+def prs_by_number(numbers):
+    """The still-open PRs among `numbers`, as `open_prs` rows, in one query per 100."""
+    owner, _, name = REPO.partition("/")
+    numbers, rows = sorted(numbers), []
+    for start in range(0, len(numbers), 100):
+        fields = " ".join(
+            f"pr{n}: pullRequest(number:{int(n)}) "
+            "{ number state mergeable baseRefName labels(first:100) { nodes { name } } }"
+            for n in numbers[start:start + 100])
+        query = f"query($owner:String!, $name:String!) {{ repository(owner:$owner, name:$name) {{ {fields} }} }}"
+        page = json.loads(_gh(["api", "graphql", "-f", f"query={query}",
+                               "-f", f"owner={owner}", "-f", f"name={name}"]))
+        if page.get("errors"):
+            raise RuntimeError(f"GitHub GraphQL errors: {page['errors']}")
+        rows += [_row(node) for node in page["data"]["repository"].values()
+                 if node and node.get("state") == "OPEN"]
+    return rows
 
 
 def resolve_unknowns(prs, sleep=time.sleep):
@@ -170,7 +197,7 @@ def resolve_unknowns(prs, sleep=time.sleep):
         log(f"{len(pending)} PR(s) with mergeability not yet computed; re-reading")
         sleep(UNKNOWN_WAIT_SECONDS)
         try:
-            fresh = {row["number"]: row for row in open_prs()}
+            fresh = {row["number"]: row for row in prs_by_number(pending)}
         except Exception as exc:
             # Giving up here would abandon every PR we DO know about, which is the
             # same run-wide failure this module exists to avoid.
@@ -220,8 +247,8 @@ def ensure_label():
 def reconcile(pr, dry_run=False):
     """Bring one PR's label into line with its mergeability.
 
-    Returns "labelled", "cleared", "unchanged", "parked", or "skipped"
-    (mergeability unknown).
+    Returns "labelled", "cleared", "unchanged", "parked", "queued" (a merge queue
+    member), or "skipped" (mergeability unknown).
     """
     number, labelled = pr["number"], LABEL in pr["labels"]
     if pr["conflicting"] is None:
@@ -235,6 +262,13 @@ def reconcile(pr, dry_run=False):
                  f"/repos/{REPO}/issues/{number}/labels/{LABEL}"])
         return "cleared"
 
+    if core.QUEUE_LABEL in {name.lower() for name in pr["labels"]}:
+        # The queue lands the head it accepted and resolves conflicts with the base itself, so
+        # asking for a push here would ask for commits that never land. Left alone like a
+        # parked PR: if the queue hands the PR back it removes its label, and the next run
+        # announces a conflict that is then the author's to fix.
+        log(f"PR #{number}: conflicts with {pr['base']}, but the merge queue holds it; leaving it")
+        return "queued"
     if HOLD_LABELS.intersection(name.lower() for name in pr["labels"]):
         # Left entirely alone, not labelled-but-silent. The label means "we have
         # told the author"; labelling without commenting would break that, and the

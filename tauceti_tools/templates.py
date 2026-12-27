@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import importlib.util
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 from functools import lru_cache
 from pathlib import Path
 
+from . import owned_scratch
 from .project import CANONICAL, ConfigError, Project, bootstrap, bootstrap_qualified, checkout_root
 
 HERE = Path(__file__).resolve().parent
@@ -141,6 +145,14 @@ def guard_app_jobs(text: str, *, runner: str = "ubuntu-latest") -> str:
     return before + "jobs:\n" + preflight + jobs
 
 
+def request_members_read(text: str) -> str:
+    """Add Members: read to the App token of a workflow that runs the merge gate."""
+    anchor = "          permission-contents: read\n"
+    if text.count(anchor) != 1:
+        raise ValueError("Expected one App token request to extend with Members: read")
+    return text.replace(anchor, anchor + "          permission-members: read  # list the scoreboard signers team\n")
+
+
 def repair_cache_url(project: Project) -> str:
     """The repair cache's public read base, or empty when ``[services.repair_cache]`` is off."""
     service = project.service("repair_cache")
@@ -158,6 +170,23 @@ def ci_data_url(project: Project) -> str:
     The service is Tau Ceti's operations dashboard. Another project's CI must not send it
     progress or telemetry, nor request an OIDC token for it."""
     return CI_DATA_URL if project.legacy else ""
+
+
+def automation_login(project: Project) -> str:
+    """The login of the project's automation App, which opens its lint repair PRs.
+
+    Tau Ceti's is its review bot. Other projects register the App as `REPOSITORY-automation`, and
+    GitHub derives its slug from that name: lower case, with each run of characters other than
+    letters and digits replaced by `-` (`Example.Ceti-automation` has slug `example-ceti-automation`).
+    Set `services.automation.app_slug` when the App has another slug.
+    """
+    if project.legacy:
+        return "tauceti-review-bot[bot]"
+    # The repository name through the qualified reference, which a project on any forge has
+    # (`project.content` is GitHub-only).
+    name = project.repository_ref("content").name.split("/")[1] + "-automation"
+    default = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    return project.service("automation").get("app_slug", default) + "[bot]"
 
 
 def substitutions(project: Project, *, source_ci=False, qualified=False) -> list[tuple[str, str]]:
@@ -248,6 +277,7 @@ def substitutions(project: Project, *, source_ci=False, qualified=False) -> list
         ("https://taucetiproject.github.io/TauCeti/docs", project.raw.get("publication", {}).get("docs_url", "")),
         ("roadmap_dir: TauCetiRoadmap", "roadmap_dir: " + project.roadmap_dir),
         ("lean_root: TauCeti", "lean_root: " + project.roots[0]),
+        ("repair_bot_login: tauceti-review-bot[bot]", "repair_bot_login: " + automation_login(project)),
         ("TauCetiRoadmap", project.roadmap_dir),
         ("TauCeti.lean", root.replace(".", "/") + ".lean"),
         ("TauCeti/", root.replace(".", "/") + "/"),
@@ -329,23 +359,78 @@ def run_script(name: str, args: list[str], project: Project | None = None) -> in
         raise ValueError(f"No shared script named {name}")
     if project is None:
         project = (bootstrap_qualified if name in LOCAL_SCRIPTS else bootstrap)([])
-    if project is None:
-        # Legacy Tau Ceti operation needs no new configuration.
-        executable = source
-    else:
-        root = checkout_root()
-        destination = Path(tempfile.mkdtemp(prefix="tauceti-scripts-"))
-        materialize(project, destination, policy_dir=root / "scripts", qualified=name in LOCAL_SCRIPTS)
-        executable = destination / name
-    command = [sys.executable, str(executable)] if executable.suffix == ".py" else ["bash", str(executable)]
-    try:
-        env = dict(os.environ)
-        if project is not None:
-            env.update(TAUCETI_PROJECT_ROOT=str(root), TAUCETI_TRUSTED_SCRIPTS=str(executable.parent))
-        return subprocess.call([*command, *args], env=env)
-    finally:
-        if project is not None:
-            shutil.rmtree(destination, ignore_errors=True)
+    with ForwardedSignals() as signals:
+        owned_scratch.sweep()  # rendered scripts and check trees of runs killed with SIGKILL
+        destination = None
+        try:
+            if project is None:
+                # Legacy Tau Ceti operation needs no new configuration.
+                executable = source
+            else:
+                root = checkout_root()
+                destination = owned_scratch.mkdtemp("tauceti-scripts-")
+                materialize(project, destination, policy_dir=root / "scripts", qualified=name in LOCAL_SCRIPTS)
+                executable = destination / name
+            # Resolve bash through PATH: on Windows a bare "bash" finds System32's WSL launcher first.
+            command = [sys.executable, str(executable)] if executable.suffix == ".py" else [shutil.which("bash") or "bash", str(executable)]
+            env = dict(os.environ, **{owned_scratch.SWEPT: "1"})
+            if project is not None:
+                env.update(TAUCETI_PROJECT_ROOT=str(root), TAUCETI_TRUSTED_SCRIPTS=str(executable.parent))
+            if signals.pending:
+                return 128 + signals.pending[0]  # stopped before the script started
+            with subprocess.Popen([*command, *args], env=env) as process:
+                signals.attach(process)
+                return process.wait()
+        finally:
+            if destination is not None:
+                shutil.rmtree(destination, ignore_errors=True)
+
+
+FORWARDED = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGINT") if hasattr(signal, name))
+
+
+class ForwardedSignals:
+    """Pass termination signals on to the script instead of dying first.
+
+    The wrapper's own default (exit on SIGTERM, or SIGKILL the child after KeyboardInterrupt as
+    `subprocess.call` does) would orphan the rendered scripts and cut short the child's own cleanup
+    of its temporary trees. Signals that arrive before the script starts are held and either stop
+    the run before it starts or are delivered as soon as it has; later ones go straight to it, and
+    the handlers stay in place until the rendered scripts are removed.
+    """
+
+    def __init__(self):
+        self.pending: list[int] = []
+        self.process: subprocess.Popen | None = None
+        self.previous: dict = {}
+
+    def __enter__(self):
+        if threading.current_thread() is threading.main_thread():
+            self.previous = {number: signal.signal(number, self.handle) for number in FORWARDED}
+        return self
+
+    def __exit__(self, *_exc):
+        for number, handler in self.previous.items():
+            if handler is not None:  # None: installed outside Python, which cannot be restored
+                signal.signal(number, handler)
+        return False
+
+    def handle(self, number, _frame):
+        if self.process is None:
+            self.pending.append(number)
+        else:
+            self.forward(number)
+
+    def forward(self, number):
+        try:
+            self.process.send_signal(number)
+        except (OSError, ValueError):  # gone already; or Windows, where the console signals the child itself
+            pass
+
+    def attach(self, process: subprocess.Popen):
+        self.process = process
+        for number in self.pending:
+            self.forward(number)
 
 
 @lru_cache(maxsize=2)
@@ -353,7 +438,8 @@ def shared_import_directory(*, qualified=False) -> Path:
     project = (bootstrap_qualified if qualified else bootstrap)([])
     if project is None:
         return ASSETS / "scripts"
-    directory = Path(tempfile.mkdtemp(prefix="tauceti-imports-"))
+    directory = owned_scratch.mkdtemp("tauceti-imports-")
+    atexit.register(shutil.rmtree, directory, True)
     materialize(project, directory, policy_dir=checkout_root() / "scripts", qualified=qualified)
     return directory
 
@@ -472,6 +558,8 @@ def write_project(project: Project, checkout: Path, role: str = "content") -> li
             text = text.replace(
                 "owner: " + project.content.split("/")[0], "owner: " + project.repos["claims"].split("/")[0]
             )
+        if relative.name == "pr-status.yml" and project.lists_signers_team:
+            text = request_members_read(text)
         if relative.name == "nightly-verify.yml" and not project.legacy:
             import re
 

@@ -14,12 +14,13 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 
 from .ci_candidate import RepositoryIdentity, canonical
-from .forge import ForgeError, Incomplete
+from .forge import ForgeError, Incomplete, RepositoryRef
 from .git_credentials import scoped_git_environment
 
 
@@ -148,6 +149,123 @@ def qualified_claim_key(source, resource):
     return "v2/" + hashlib.sha256(canonical(value)).hexdigest()
 
 
+# Native Forgejo leases (review and branch) live in a small repository on the same Forgejo, not in
+# the pull request's own repository. A lease is a push, and a push first receives the target's whole
+# ref advertisement: on TauCetiProject/TauCeti, with about 31,000 refs, every lease cost seconds and
+# the lease traffic overloaded the forge (decision 308). A lease excludes others only if every client
+# leases in the same place, so the shared repository is the default in code, keyed by the content
+# repository; TAUCETI_FORGEJO_CLAIM_REPO=owner/name overrides it for testing, and naming the content
+# repository itself keeps leases there. Content repositories not listed lease in themselves.
+FORGEJO_CLAIM_REPO_ENV = "TAUCETI_FORGEJO_CLAIM_REPO"
+SHARED_FORGEJO_CLAIM_REPOS = {"taucetiproject/tauceti": "TauCetiProject/tauceti-claims"}
+_lease_repository_ids: dict[tuple[str, str], int] = {}
+_lease_repository_lock = threading.Lock()
+
+
+class LeaseConfigurationError(Incomplete):
+    """The lease repository refuses this client: no push access, or Actions enabled. Reported loudly
+    and never answered by leasing somewhere else, since a lease elsewhere excludes nobody."""
+
+
+def _configuration_error(message):
+    print(f"claim: configuration error: {message}", file=sys.stderr, flush=True)
+
+
+def forgejo_lease_repository(source, client, environment=None):
+    """The repository identity that holds native leases on `source`'s pull requests.
+
+    Lease keys stay qualified by the source's server, native repository ID and resource
+    (`qualified_claim_key`), so a key is the same whichever repository holds it and several sources
+    can share one lease repository. The lease repository's native ID is read once per process;
+    `ForgejoGitClaim` re-checks it, with push access and Actions off, before every lease command.
+    Raises ForgeError or Incomplete if it cannot be read and ValueError for a malformed setting:
+    a lease that cannot be placed is unavailable, never moved back to the content repository.
+    """
+    env = os.environ if environment is None else environment
+    if not isinstance(source, RepositoryIdentity):
+        raise ValueError("native leases require a source identity")
+    if FORGEJO_CLAIM_REPO_ENV in env:
+        name = env[FORGEJO_CLAIM_REPO_ENV].strip()
+        if not name:
+            raise ValueError(f"{FORGEJO_CLAIM_REPO_ENV} is set but empty")
+    else:
+        name = SHARED_FORGEJO_CLAIM_REPOS.get(source.repository.name.casefold())
+        if name is None:
+            return source
+    repository = RepositoryRef(source.repository.forge, name)
+    if repository.key == source.repository.key:
+        return source
+    cache = (repository.forge.key, repository.name.casefold())
+    # Held across the lookup, so concurrent first leases in one process make one request.
+    with _lease_repository_lock:
+        native_id = _lease_repository_ids.get(cache)
+        if native_id is None:
+            row = client.repository(repository)
+            native_id = row.get("id") if isinstance(row, dict) else None
+            if type(native_id) is not int or native_id < 1:
+                raise Incomplete("Forgejo lease repository returned no native ID")
+            _lease_repository_ids[cache] = native_id
+    return RepositoryIdentity(repository, native_id)
+
+
+class UnavailableLease:
+    """A native lease whose repository could not be determined: every command is unavailable (2)."""
+
+    held = False
+    thread = None
+
+    def __init__(self, error):
+        self.last_error = error
+        self.stop = threading.Event()
+
+    def command(self, verb):
+        if verb != "release":
+            print(f"claim: {self.last_error}", file=sys.stderr, flush=True)
+        return 0 if verb == "release" else 2
+
+    def acquire(self):
+        return self.command("acquire")
+
+    def start_heartbeat(self):
+        pass
+
+    def release(self):
+        self.stop.set()
+        return 0
+
+
+def forgejo_lease(
+    source,
+    resource,
+    owner,
+    ttl=1800,
+    *,
+    client,
+    token,
+    credential_origin,
+    cache_base=None,
+    acquire_timeout=None,
+    environment=None,
+):
+    """The native lease on `resource` of `source`, in its lease repository (`forgejo_lease_repository`)."""
+    try:
+        repository = forgejo_lease_repository(source, client, environment)
+    except (ForgeError, Incomplete, ValueError, OSError) as error:
+        return UnavailableLease(f"Forgejo lease repository unavailable: {error}")
+    return ForgejoGitClaim(
+        repository,
+        resource,
+        owner,
+        ttl,
+        source=source,
+        client=client,
+        token=token,
+        credential_origin=credential_origin,
+        cache_base=cache_base,
+        acquire_timeout=acquire_timeout,
+    )
+
+
 class ForgejoGitClaim(GitClaim):
     """Explicit native Git lease; unavailable observations never mean ownership.
 
@@ -157,7 +275,18 @@ class ForgejoGitClaim(GitClaim):
     """
 
     def __init__(
-        self, repository, resource, owner, ttl=1800, *, source, client, token, credential_origin, cache_base=None
+        self,
+        repository,
+        resource,
+        owner,
+        ttl=1800,
+        *,
+        source,
+        client,
+        token,
+        credential_origin,
+        cache_base=None,
+        acquire_timeout=None,
     ):
         if (
             not isinstance(repository, RepositoryIdentity)
@@ -168,12 +297,17 @@ class ForgejoGitClaim(GitClaim):
             raise ValueError("native claim repository and credential origins differ")
         if type(ttl) is not int or not 1 <= ttl <= 86400:
             raise ValueError("claim TTL must be a bounded integer")
+        if acquire_timeout is not None and (type(acquire_timeout) is not int or not 1 <= acquire_timeout <= 600):
+            raise ValueError("claim acquire timeout must be a bounded integer")
         if not isinstance(owner, str) or not owner or len(owner) > 512 or any(c in owner for c in "\0\r\n"):
             raise ValueError("claim owner must be a bounded process identity")
         super().__init__(repository.repository.name, qualified_claim_key(source, resource), owner, ttl)
         self.repository_identity, self.client = repository, client
         self._command_lock = threading.Lock()
         self.command_timeout = 30
+        # The Git exchange of `acquire` alone may run longer (review leases on a slow forge); None
+        # keeps command_timeout. Renew and release keep the short limit either way.
+        self.acquire_timeout = acquire_timeout
         self.script = str(script_path())  # Never execute an ambient candidate-selected helper.
         self.env = scoped_git_environment(credential_origin, token)
         base = (
@@ -187,6 +321,8 @@ class ForgejoGitClaim(GitClaim):
             canonical({"repository": repository.repository.key, "id": repository.native_id})
         ).hexdigest()
         self.directory = base.absolute() / (scope + ".git")
+        self.last_error = None
+        self._errors = b""
         self.git = shutil.which("git")
         if not self.git or not shutil.which("bash") or not shutil.which("jq"):
             raise OSError("native claims require Git, Bash and jq")
@@ -207,15 +343,21 @@ class ForgejoGitClaim(GitClaim):
             or row["id"] != self.repository_identity.native_id
             or not isinstance(row.get("full_name"), str)
             or row["full_name"].casefold() != self.repository_identity.repository.name.casefold()
-            or row.get("has_actions") is not False
             or row.get("archived") is not False
             or row.get("mirror") is not False
         ):
             raise Incomplete("native claims require the bound writable repository with Actions disabled")
+        name = self.repository_identity.repository.name
+        if row.get("has_actions") is not False:
+            raise LeaseConfigurationError(f"{name} has Actions enabled; an owner must turn Actions off")
+        permissions = row.get("permissions")
+        if isinstance(permissions, dict) and permissions.get("push") is not True:
+            raise LeaseConfigurationError(f"this Forgejo account cannot push to {name}; it needs code write there")
 
     def _prepare(self):
-        self.directory.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(str(self.directory) + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        directory, env = self.directory, self.env
+        directory.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(str(directory) + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             info = os.fstat(fd)
             if (
@@ -234,19 +376,19 @@ class ForgejoGitClaim(GitClaim):
                     if time.monotonic() >= deadline:
                         raise
                     time.sleep(0.01)
-            if self.directory.is_symlink():
+            if directory.is_symlink():
                 raise OSError("native claim cache cannot be a symlink")
-            if not self.directory.exists():
+            if not directory.exists():
                 subprocess.run(
-                    [self.git, "init", "--quiet", "--bare", "--template=", str(self.directory)],
-                    env=self.env,
+                    [self.git, "init", "--quiet", "--bare", "--template=", str(directory)],
+                    env=env,
                     check=True,
                     capture_output=True,
                     timeout=30,
                 )
             local = subprocess.run(
-                [self.git, "-C", str(self.directory), "config", "--local", "--null", "--list", "--no-includes"],
-                env=self.env,
+                [self.git, "-C", str(directory), "config", "--local", "--null", "--list", "--no-includes"],
+                env=env,
                 check=True,
                 capture_output=True,
                 text=True,
@@ -258,7 +400,7 @@ class ForgejoGitClaim(GitClaim):
                 "core.filemode": {"true", "false"},
                 "core.ignorecase": {"true", "false"},
                 "core.precomposeunicode": {"true", "false"},
-                "remote.origin.url": {self.env["CLAIM_GIT_URL"]},
+                "remote.origin.url": {env["CLAIM_GIT_URL"]},
                 "remote.origin.fetch": {"+refs/heads/*:refs/remotes/origin/*"},
             }
             seen = set()
@@ -270,21 +412,21 @@ class ForgejoGitClaim(GitClaim):
                     raise OSError("native claim cache contains unexpected Git configuration")
                 seen.add(key)
             remote = subprocess.run(
-                [self.git, "-C", str(self.directory), "remote", "get-url", "origin"],
-                env=self.env,
+                [self.git, "-C", str(directory), "remote", "get-url", "origin"],
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=30,
             )
             if remote.returncode == 2:
                 subprocess.run(
-                    [self.git, "-C", str(self.directory), "remote", "add", "origin", self.env["CLAIM_GIT_URL"]],
-                    env=self.env,
+                    [self.git, "-C", str(directory), "remote", "add", "origin", env["CLAIM_GIT_URL"]],
+                    env=env,
                     check=True,
                     capture_output=True,
                     timeout=30,
                 )
-            elif remote.returncode != 0 or remote.stdout.strip() != self.env["CLAIM_GIT_URL"]:
+            elif remote.returncode != 0 or remote.stdout.strip() != env["CLAIM_GIT_URL"]:
                 raise OSError("native claim cache belongs to another remote")
         finally:
             os.close(fd)
@@ -294,10 +436,16 @@ class ForgejoGitClaim(GitClaim):
         if verb != "release":
             args.append(str(self.ttl))
         process = subprocess.Popen(
-            args, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True
+            args,
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
         )
+        timeout = self.acquire_timeout if verb == "acquire" and self.acquire_timeout else self.command_timeout
+        self._errors = b""
         try:
-            process.communicate(timeout=self.command_timeout)
+            _, self._errors = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -332,8 +480,18 @@ class ForgejoGitClaim(GitClaim):
             self._prepare()
             phase = "Git transport"
             result = self._run(verb)
+            if result == 2 and verb in {"acquire", "renew", "release"} and self._push_refused():
+                raise LeaseConfigurationError(
+                    f"this Forgejo account cannot push to {self.repository_identity.repository.name}; "
+                    "it needs code write there"
+                )
             phase = "repository binding"
             self._bound()
+        except LeaseConfigurationError as error:
+            # Loud, and never answered by leasing elsewhere: a lease elsewhere excludes nobody.
+            self.last_error = f"native claim configuration error: {error}"
+            _configuration_error(str(error))
+            result = 2
         except (ForgeError, Incomplete, OSError, subprocess.SubprocessError):
             self.last_error = f"native claim {phase} unavailable"
             result = 2
@@ -343,6 +501,13 @@ class ForgejoGitClaim(GitClaim):
         if verb in {"acquire", "renew", "holds"}:
             self.held = result == 0
         return result
+
+    def _push_refused(self):
+        errors = (self._errors or b"").decode("utf-8", "replace")
+        return any(
+            marker in errors
+            for marker in ("is not allowed to push", "Permission denied", "The requested URL returned error: 403")
+        )
 
     def release(self):
         self.stop.set()

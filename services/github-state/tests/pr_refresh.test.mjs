@@ -328,6 +328,21 @@ test('base pushes coalesce one inventory refresh, preserving pages and in-flight
  }finally{await f.close();}
 });
 
+test('main follows only chained pushes; a late redelivery or a lost push rereads main instead',async()=>{
+ const f=await fixture();try{
+  const [x,z,a,b,c]=['0','1','2','3','4'].map(s=>s.repeat(40)),mainKey='refs:{"name":"main"}';
+  const push=async(id,before,after)=>{f.objects.set(id,JSON.stringify({ref:'refs/heads/main',before,after,repository:{default_branch:'main'}}));await f.state.ingest({repository:'org/repo',key:id,delivery:id,event:'push',received:Date.now()});};
+  const main=async()=>(await f.state.rows({repository:'org/repo',operation:'refs',args:{name:'main'}}))[0].object.sha;
+  const reread=async()=>{const rows=(await f.store.exec('SELECT dirty FROM jobs WHERE key=?',mainKey)).toArray();await f.store.exec('DELETE FROM jobs WHERE key=?',mainKey);return rows.length===1 && rows[0].dirty===1;};
+  await push('first',x,z);assert.equal(await main(),z);assert.equal(await reread(),false);
+  await push('after-lost',a,b);assert.equal(await main(),z,'z..a was lost, so b cannot be trusted as the tip');assert.equal(await reread(),true);
+  await f.state.put('refs','refs/heads/main',{ref:'refs/heads/main',object:{sha:b,type:'commit'}},Date.now());
+  await push('next',b,c);assert.equal(await main(),c);assert.equal(await reread(),false);
+  await push('redelivered',z,a);assert.equal(await main(),c,'a redelivered old push never moves main back');assert.equal(await reread(),true);
+  await push('duplicate',b,c);assert.equal(await main(),c);assert.equal(await reread(),false);
+ }finally{await f.close();}
+});
+
 test('batched PR reads publish independent members and cannot overwrite a newer webhook',async()=>{
  const f=await fixture();try{
   for(const number of [7,8]) {await f.state.put('pr',String(number),{...record(old),number,mergeable:'UNKNOWN'});await f.state.enqueue({...q,args:{number}},0);}
@@ -339,5 +354,23 @@ test('batched PR reads publish independent members and cannot overwrite a newer 
   assert.equal(requests,1);assert.equal(f.state.groupedPublication.members,2);assert.equal(f.state.groupedPublication.admissions,1);assert.equal((await f.state.rows({...q,args:{number:8}})).mergeable,'CONFLICTING');
   const current=JSON.parse((await f.store.exec("SELECT data FROM resources WHERE kind='pr' AND id='7'")).one().data);assert.equal(current.headRefOid,latest);
   assert.equal((await f.store.exec('SELECT dirty FROM jobs WHERE key=?',key)).one().dirty,1);
+ }finally{await f.close();}
+});
+
+test('a committed refresh re-derives survey review facts that a stale projection hides',async()=>{
+ const f=await fixture();try{
+  await seed(f);
+  const board=(id,at,sha)=>({id,updated_at:at,created_at:at,user:{login:'reviewer'},body:'<!--tauceti-scoreboard-->\n<!--tauceti-meta:v1 '+JSON.stringify({head_sha:sha,mode:'commit',states:{placement:'blocking_request'}})+'-->'});
+  const comment=async(id,at,sha)=>{await f.state.put('issue_comments',id,board(Number(id),at,sha),Date.now(),false,'7');await f.state.membership('issue_comments:{"number":7}',id,true);};
+  const stored=async()=>JSON.parse((await f.store.exec("SELECT data FROM survey_state WHERE number='7'")).one().data).meta.head_sha;
+  await comment('1','2026-11-01T09:00:00Z',old);await f.state.hydrateSurvey('7');const stale=await f.state.projectedSurvey('7');
+  await comment('2','2026-11-01T10:00:00Z',head);
+  // An obsolete projection marked clean, as a lost invalidation left it.
+  await f.store.exec("UPDATE survey_state SET data=? WHERE number='7'",stale);await f.store.exec("DELETE FROM survey_dirty WHERE number='7'");
+  assert.equal(await stored(),old);
+  upstream(f,async()=>({data:record(),api:'core'}));
+  assert.equal((await f.state.refreshPR({repository:'org/repo',number:7,expected_head:old})).outcome,'refreshed');
+  assert.equal(await stored(),head);
+  assert.equal((await f.store.exec("SELECT number FROM survey_dirty WHERE number='7'")).toArray().length,0);
  }finally{await f.close();}
 });

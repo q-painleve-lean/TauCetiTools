@@ -29,6 +29,30 @@ case aliases and renames retain the same source key. Existing GitHub leases keep
 their current names. Native TTLs must be positive integers at most 86400 seconds;
 each concurrent run must have a different owner nonce.
 
+Native review leases (`ForgejoReviewSource.claim`) and TauCetiWorker's native branch
+leases are built by `forgejo_lease`, which places them with
+`forgejo_lease_repository`. Leases on TauCetiProject/TauCeti pull requests live in
+TauCetiProject/tauceti-claims on the same Forgejo, not in TauCeti itself: a lease is a
+push, and a push first receives the target's whole ref advertisement, which on
+TauCeti's tens of thousands of refs made every lease slow and loaded the forge. Every
+client must lease in the same place, so this is the default in code.
+`TAUCETI_FORGEJO_CLAIM_REPO=owner/name` overrides it for testing; naming the content
+repository keeps leases there. Other content repositories lease in themselves. Keys
+stay qualified by the source, so a key is the same in either repository. A lease in
+one repository does not exclude a lease on the same key in another, and nothing reads
+the old place after a move: before pointing a project's leases at a new repository,
+every client that leases on it must move together, or the old ones must be stopped.
+
+With the default lease repository, acquiring, renewing and releasing a lease on a
+TauCeti pull request never touch TauCeti's refs. The `refs/tauceti-claims/*` refs
+left in TauCeti from before the move are expired, and `forgejo_lease` no longer reads them.
+
+A lease that cannot be placed is unavailable (exit 2), never moved back to TauCeti,
+since a lease elsewhere excludes nobody. A lease repository that is unreadable, or a
+malformed setting, is unavailable. Missing push access (the API's `permissions.push`,
+or Forgejo refusing the push) and Actions left enabled are configuration errors:
+`claim: configuration error: ...` on standard error and in `last_error`.
+
 The claims repository must have Actions disabled. Every native command checks its
 name, native ID, archive/mirror flags and Actions setting before and after Git.
 Administrative repository rename/deletion must not overlap an operation. Token

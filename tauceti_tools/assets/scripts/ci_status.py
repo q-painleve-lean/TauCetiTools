@@ -18,7 +18,9 @@ from github_api import APIError, Deferred, GitHub
 from tauceti_tools.self_tested import eligible
 
 SCHEMA = "tauceti-ci.pr-status-intent/v1"
-CONTEXTS = {"build", "bump-guard", "scope"}
+# `main-integration` is the queue's idle-capacity test of an accepted head on current main; it is
+# posted without a PR fence (the head may be self-tested or no longer the PR's head).
+CONTEXTS = {"build", "bump-guard", "main-integration", "scope"}
 STATES = {"error", "failure", "pending", "success"}
 FIELDS = {"schema", "repo", "sha", "run_id", "attempt", "pr", "base_ref", "payload"}
 PAYLOAD_FIELDS = {"state", "context", "description", "target_url"}
@@ -224,6 +226,10 @@ def newer_status(record, snapshot, started_at):
         return None
 
 
+# A scope approval read slower than this retried; the run and status fence is read again before posting.
+FENCE_REFRESH_SECONDS = 10
+
+
 def binding(record):
     return tuple(record[key] for key in ("repo", "run_id", "attempt", "sha", "pr", "base_ref"))
 
@@ -260,7 +266,21 @@ def publish(records, *, max_wait=600):
                         path.unlink(missing_ok=True)
                         break
                     payload = record["payload"]
+                    started = time.monotonic()
                     approval_ok = scope_approved(api, record)
+                    if time.monotonic() - started > FENCE_REFRESH_SECONDS:
+                        # The bors read was slow (it retried): read the run and status fence again.
+                        current = fence(api, record)
+                        superseded = None if not current else newer_status(
+                            record, status_snapshot(api, record), current.get("run_started_at"))
+                        if not current or superseded:
+                            print(f"ci-status: obsolete {record['payload']['context']} intent skipped")
+                            path.unlink(missing_ok=True)
+                            break
+                        if superseded is None:
+                            print(f"ci-status: recent history cannot establish {record['payload']['context']} ordering; retaining intent", file=sys.stderr)
+                            failures += 1
+                            break
                     if not approval_ok:
                         # Clear an older green waiver on the same SHA. Revocation
                         # cannot be represented by silently skipping publication.

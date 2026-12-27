@@ -109,6 +109,25 @@ Its main fields are `repositories.content`, `repositories.roadmap`, `project.bra
 Use actual repository names and immutable full commit SHAs. Do not place passwords,
 tokens, PEM keys or database URLs in the public configuration.
 
+Every account's review scoreboard counts toward merging unless `[review]` names the
+signers: `signers = "@ExampleOrg/reviewers"` counts only the boards of that organization
+team's members, and `signers = "alice, bob"` only those logins'. On GitHub the two review
+Apps, `tauceti-review-bot[bot]` and `tauceti-review-poster[bot]`, sign under either form
+without being named, since an App cannot join a team. `TauCetiProject/TauCeti` alone has
+another default: left unset there, the setting is `@TauCetiProject/reviewers`, and `"*"`
+says every account in so many words. A team is listed each time
+the merge gate runs, so the automation App then also needs **Organization permissions →
+Members: Read**. Once the setting names a team, the generated `pr-status.yml` requests it and
+the App manifest and setup instructions include it. The setting reaches every tool as
+`TAUCETI_SCOREBOARD_SIGNERS`; a project that leaves it out exports nothing, so a value a
+worker host sets for itself stands, and a project that sets it replaces that value.
+
+A project that brings signers in after reviews have accumulated can keep them: a team or a
+login list followed by `since <instant>`, as in
+`signers = "@ExampleOrg/reviewers since 2026-12-15T00:00:00Z"` (ISO-8601 with its offset),
+begins the rule at that instant, and a scoreboard last edited before it counts whoever
+posted it. Every scoreboard posted or edited from then on needs a signer.
+
 Commands select configuration in this order: explicit `--conf PATH_OR_HTTPS_URL`,
 `TAUCETI_CONF`, `./tauceti.toml`, then `tauceti.toml` at the current Git checkout's root.
 For example, `tauceti doctor` works from the content checkout or any of its subdirectories.
@@ -462,7 +481,17 @@ being installed on the content repository.
 
 For each App enter:
 
-- **GitHub App name:** a unique name such as `ExampleCeti-automation`.
+- **GitHub App name:** a unique name such as `ExampleCeti-automation`. The PR build recognizes
+  the automation App's lint repair PRs by its login, the App's slug followed by `[bot]`. GitHub
+  derives the slug from the name: lower case, with each run of characters other than letters and
+  digits replaced by `-`, so `Example.Ceti-automation` logs in as `example-ceti-automation[bot]`.
+  If you register another name, give its actual slug, shown in the App's settings URL, in
+  `tauceti.toml` (the table takes no `mode`):
+
+  ```toml
+  [services.automation]
+  app_slug = "examplecetis-bot"
+  ```
 - **Homepage URL:** the content repository, or the service URL for Bors/state.
 - **Where can this GitHub App be installed?** **Any account**.
 - For non-webhook roles, clear **Active** in Webhook.
@@ -799,6 +828,31 @@ It can queue without a bound, including when `pr_queue_limit = 0`: that limit
 controls when later preference tiers are tried, rather than the overflow queue.
 Jobs already waiting on the fleet stay there when cloud capacity becomes free.
 Set `FLEET_CI_ENABLED=false` to stop routing new jobs to the fleet.
+
+Set the repository variable `FLEET_PRIORITY_LABEL` to a PR label (for a sprint, say `grh`) to
+start the PR builds of PRs carrying it on Fleet runners before every other PR build:
+
+```sh
+gh variable set FLEET_PRIORITY_LABEL --repo OWNER/REPO --body grh
+# Off: every PR build waits in queue order again.
+gh variable set FLEET_PRIORITY_LABEL --repo OWNER/REPO --body ''
+```
+
+The picker compares the label case-insensitively with the PR's labels: the
+`pull_request_target` event's own when they include it, otherwise one read of the PR's current
+labels, since an `opened` event usually predates labelling (a Forgejo PR's from its forge, for
+the queue's `pr`-priority main-integration builds). Such a build targets the
+`tauceti-fleet-pr-priority` class, regardless of `pr_queue_limit` and cloud capacity, while an
+online Fleet runner offers that class; otherwise, or if the labels cannot be read, it is routed
+like any other PR build. Every Fleet PR runner offers the class, and while priority builds wait,
+updated hosts register freed slots as runners that offer only it, so no ordinary build can take
+them (TauCetiFleet `services/ci-broker/README.md`, "Priority PR builds"). Waiting priority builds
+count toward `pr_queue_limit`, so ordinary builds spill to later tiers sooner. A label added
+after a build was queued takes effect at the PR's next build. Maintenance builds (bot Mathlib bumps and
+lint repairs) skip the picker; while the variable is set they target the priority class too,
+since a priority wave otherwise holds every freed slot and they would wait until it ends.
+They also get a 720-minute job limit instead of GitHub's default 360 minutes: a bump's PR
+build starts cold, since PR builds never publish to the Lake cache.
 
 ### Runtime Namespace controls
 
@@ -1460,3 +1514,10 @@ Ordinary PRs do not report out-of-scope baseline or suppression entries as fixed
 Local scoped lint retains its existing downstream and global-docstring behavior unless
 `LINT_CHANGED_ONLY=1` is explicitly set. To reproduce PR preflight locally, pass both variables;
 to reproduce staging, unset both and run `scripts/lint-env.sh` and `scripts/lint-style.sh`.
+
+A changed-only run with `LINT_IMPORT_ALL=1` imports every TauCeti module and still lints only the
+selected modules' declarations. Some verdicts depend on the imports: a `simpNF` or `checkType`
+check that stops at its heartbeat limit in the whole library can pass in the selected modules'
+closure. The queue worker's early lint of a prepared batch sets it, so its findings for those
+declarations match the whole-library lint's. It needs about as much memory as one whole-library
+lint shard.

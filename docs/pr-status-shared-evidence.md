@@ -44,8 +44,12 @@ queue-control runners retain their current capacity and trust restrictions.
 The checkpoint retains pending PRs, retryable errors, quota holds by credential
 and API resource, and the last complete shared change boundary. Disposable
 decision caches bind the repository, head, merge base, policy, relevant labels,
-comments and statuses. Membership validity is never extended by decision reuse.
+comments and statuses.
 Verified immutable comparisons and changed paths are reusable across restarts.
+Comment changes also name issues, and a closed PR's activity names it, so such
+numbers can enter the pending list. A later batch drops a retained number that
+is neither an open head nor in a complete open-PR inventory at least as new as
+the boundary that found it, instead of retrying it forever.
 
 Exit 0 means the observed discovery boundary completed without errors. Exit 75
 means resumable deferral, including a time budget, quota hold or missing shared
