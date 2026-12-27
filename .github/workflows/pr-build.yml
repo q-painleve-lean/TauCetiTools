@@ -1891,6 +1891,7 @@ jobs:
         if: ${{ env.INFRA != '1' }}
         env:
           SANDBOX_PHASE: build
+          RECLAIM_STORAGE_OUTCOME: ${{ steps.reclaim-hosted-storage.outcome }}
           # The build phase's time limit on a GitHub-hosted runner, in minutes (30 to 330). Passing
           # hosted build phases took 5 min at the median, 73 min at p99 and 104 min at most in a
           # sample of 364 on 29 and 30 Nov 2026, and two builds stopped at 120 min were at 98% of
@@ -1941,7 +1942,7 @@ jobs:
           # later phase writes its own file beside it.
           resource_observer=()
           log_hosted_resources=false
-          if [ "${SANDBOX_PHASE:-}" = build ] && [ '${{ steps.reclaim-hosted-storage.outcome }}' = success ]; then
+          if [ "${SANDBOX_PHASE:-}" = build ] && [ "${RECLAIM_STORAGE_OUTCOME:-}" = success ]; then
             log_hosted_resources=true
           fi
           if [ "$CI_RESOURCE_EXPERIMENT" = "1" ] || [ "$log_hosted_resources" = true ]; then
