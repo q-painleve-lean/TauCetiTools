@@ -759,6 +759,7 @@ SETUP_STEPS = {
     "mathlib_ltars": "Mathlib cache restore",
     "mathlib_fetch": "Mathlib fetch",
     "root_cache": "Lake cache fetch",
+    "dependency_cache": "dependency cache fetch",
 }
 CLASSIFIER = "Name the runner setup step that failed, if any"
 
@@ -820,7 +821,7 @@ class SetupFailureTests(unittest.TestCase):
         from tauceti_tools.self_tested import INFRASTRUCTURE_DESCRIPTIONS, SETUP_DESCRIPTION
         self.assertIn(SETUP_DESCRIPTION, INFRASTRUCTURE_DESCRIPTIONS)
         # elan and bwrap install before the tested identity is recorded; the cache fetches after.
-        for identity_ok, failed in ((0, "elan install"), (1, "Mathlib fetch")):
+        for identity_ok, failed in ((0, "elan install"), (1, "Mathlib fetch"), (1, "dependency cache fetch")):
             with self.subTest(failed=failed):
                 self.assertEqual(self.verdict(identity_ok, SETUP_FAILED=failed), ("failure", SETUP_DESCRIPTION))
 
@@ -836,9 +837,11 @@ class SetupFailureTests(unittest.TestCase):
 
     def test_a_batch_gets_a_terminal_failure_naming_the_step(self):
         from tauceti_tools.self_tested import INFRASTRUCTURE_DESCRIPTIONS
-        state, desc = self.verdict(1, SETUP_FAILED="Mathlib fetch", IS_BATCH="true")
-        self.assertEqual((state, desc), ("failure", "build not run \u2014 runner setup failed (Mathlib fetch)"))
-        self.assertFalse(desc.startswith(INFRASTRUCTURE_DESCRIPTIONS))
+        for failed in ("Mathlib fetch", "dependency cache fetch"):
+            with self.subTest(failed=failed):
+                state, desc = self.verdict(1, SETUP_FAILED=failed, IS_BATCH="true")
+                self.assertEqual((state, desc), ("failure", f"build not run — runner setup failed ({failed})"))
+                self.assertFalse(desc.startswith(INFRASTRUCTURE_DESCRIPTIONS))
 
     def test_a_candidate_rejected_before_the_setup_failure_keeps_its_verdict(self):
         # The source guards and the shim metadata check run before the toolchain and cache downloads.

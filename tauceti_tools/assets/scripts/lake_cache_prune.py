@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Drop Lake cache mappings whose artifacts never arrived, keeping every verified artifact.
 
-Usage: python3 scripts/lake_cache_prune.py <project>/.lake/cache
+Usage: python3 scripts/lake_cache_prune.py <project>/.lake/cache [dependency]
 
-lake-cache-get.sh calls this under LAKE_CACHE_INCOMPLETE=prune after every attempt of an
-incomplete transfer. Lake installs an artifact only after verifying its hash, so every artifact
+lake-cache-get.sh checks the pinned dependency after the last attempt. The root CI bundle
+uses the unrestricted form. Lake installs an artifact only after verifying its hash, so every artifact
 file present is sound; a mapping record (outputs/<scope>/<input hash>.json) that names an absent
 artifact would be unresolvable and fail the offline build under `--iofail`. Removing exactly those
 records makes Lake treat the affected modules as cache misses and build them from source, while
@@ -19,6 +19,7 @@ import re
 import sys
 
 ARTIFACT = re.compile(r"[0-9a-f]{16}(?:\.[A-Za-z0-9.]+)?")
+MAX_MISSING = 100
 
 
 def references(value):
@@ -38,11 +39,19 @@ def present(artifacts: Path, name: str) -> bool:
     return "." not in name and any(path.is_file() for path in artifacts.glob(name + ".*"))
 
 
-def prune(cache: Path) -> tuple[int, int]:
-    """Remove unresolvable mapping records; return (kept, removed)."""
+def prune(cache: Path, dependency: str | None = None) -> tuple[int, int]:
+    """Count usable and missing mappings. Only prune caches eligible for a build."""
     artifacts = cache / "artifacts"
-    kept = removed = 0
-    for record in sorted((cache / "outputs").glob("*/*.json")):
+    kept = 0
+    missing = []
+    outputs = cache / "outputs"
+    if dependency is None:
+        records = outputs.glob("*/*.json")
+    else:
+        if not dependency or dependency in (".", "..") or Path(dependency).name != dependency:
+            raise ValueError("invalid dependency cache scope")
+        records = (outputs / dependency).glob("*.json")
+    for record in sorted(records):
         try:
             names = references(json.loads(record.read_text()).get("data"))
         except (OSError, ValueError, AttributeError):
@@ -50,17 +59,23 @@ def prune(cache: Path) -> tuple[int, int]:
         if names and all(present(artifacts, name) for name in names):
             kept += 1
         else:
+            missing.append(record)
+    if dependency is None or (kept and len(missing) <= MAX_MISSING):
+        for record in missing:
             record.unlink(missing_ok=True)
-            removed += 1
-    return kept, removed
+    return kept, len(missing)
 
 
-def main(cache: Path) -> int:
-    kept, removed = prune(cache)
+def main(cache: Path, dependency: str | None = None) -> int:
+    kept, removed = prune(cache, dependency)
+    if dependency is not None and (not kept or removed > MAX_MISSING):
+        print(f"::error::{dependency} cache unavailable or incomplete: kept {kept}, missing {removed} "
+              f"(limit {MAX_MISSING}). Stopping before the offline build.", flush=True)
+        return 1
     print(f"Lake cache: kept {kept} mappings with verified artifacts; dropped {removed} whose artifacts "
-          f"are missing, so only those modules build from source", flush=True)
+          "are missing", flush=True)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(Path(sys.argv[1])))
+    sys.exit(main(Path(sys.argv[1]), *sys.argv[2:]))

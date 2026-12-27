@@ -28,13 +28,13 @@
 # a total miss, and a total miss costs a full recompile, far dearer than the extra requests a
 # longer walk would have made. `1` asks about HEAD alone and never walks.
 #
-# A TOTAL miss is non-fatal: the build just recompiles from scratch, as when the cache is off.
-# A PARTIAL fetch is non-fatal too, but must not reach the offline build. Since v4.34.0-rc1,
+# For the root package a TOTAL miss is non-fatal. Pinned dependencies instead require a
+# usable cache for the exact revision and allow at most 100 missing mappings.
+# A PARTIAL root fetch is also non-fatal, but is discarded before the offline build. Since v4.34.0-rc1,
 # Lake downloads to temporary files, verifies their hashes, atomically installs only valid
 # artifacts, and returns failure when any transfer fails. A retry over the same cache therefore
-# preserves verified artifacts and fetches only those still missing. If every attempt fails, we
-# discard the partial cache before the build so its final behavior remains exactly the same as
-# when the cache is switched off. See https://github.com/leanprover/lean4/pull/14651 and
+# preserves verified artifacts and fetches only those still missing.
+# See https://github.com/leanprover/lean4/pull/14651 and
 # https://github.com/TauCetiProject/TauCeti/issues/2062.
 set -euo pipefail
 
@@ -88,9 +88,8 @@ MISS_RE='no outputs found|outputs not found for revision'
 # throwing away and redownloading the whole cache.
 # A dependency's cache (dependency-cache-get.py) can ask for more attempts with growing delays
 # (LAKE_CACHE_ATTEMPTS, LAKE_CACHE_RETRY_DELAY seconds, multiplied by LAKE_CACHE_RETRY_GROWTH after
-# each attempt up to LAKE_CACHE_RETRY_MAX_DELAY seconds, 0 for no cap), and for LAKE_CACHE_INCOMPLETE=prune, which keeps every verified artifact and drops
-# only the mappings whose artifacts never arrived, so just those modules build from source. Unset,
-# all of this behaves as before.
+# each attempt up to LAKE_CACHE_RETRY_MAX_DELAY seconds, 0 for no cap). LAKE_CACHE_INCOMPLETE=prune
+# requires a usable dependency cache and drops missing mappings only within the allowed limit.
 ATTEMPTS="${LAKE_CACHE_ATTEMPTS:-3}"
 RETRY_DELAY="${LAKE_CACHE_RETRY_DELAY:-2}"
 RETRY_GROWTH="${LAKE_CACHE_RETRY_GROWTH:-1}"
@@ -197,25 +196,28 @@ if [ -n "$BASE_REV" ]; then
   lookup base --rev="$BASE_REV"
   case "$outcome" in
     clean) echo "Lake cache: fetched the outputs of base revision $BASE_REV" ;;
-    miss) echo "Lake cache: no outputs for base revision $BASE_REV; walking up to $LAKE_CACHE_MAX_REVS revisions from HEAD" ;;
+    miss)
+      if [ "$INCOMPLETE" != prune ]; then
+        echo "Lake cache: no outputs for base revision $BASE_REV; walking up to $LAKE_CACHE_MAX_REVS revisions from HEAD"
+      fi ;;
   esac
 fi
-if [ "$outcome" = miss ]; then
+if [ "$INCOMPLETE" = prune ]; then
+  # Never substitute HEAD for a missing pinned revision. Check the dependency's own
+  # mappings even on exit 0: an empty cache must not trigger a full source build.
+  : "${LAKE_CACHE_PACKAGE:?dependency cache requires a package}"
+  if [ "$outcome" = miss ]; then
+    echo "::error::$LAKE_CACHE_PACKAGE: no cache for pinned revision $BASE_REV"
+    exit 1
+  fi
+  python3 "$(dirname -- "${BASH_SOURCE[0]}")/lake_cache_prune.py" "$PROJECT_DIR/.lake/cache" "$LAKE_CACHE_PACKAGE"
+  outcome=clean
+elif [ "$outcome" = miss ]; then
   lookup walk --max-revs="$LAKE_CACHE_MAX_REVS"
   if [ "$outcome" = clean ]; then echo "Lake cache: fetched outputs found by walking up to $LAKE_CACHE_MAX_REVS revisions from HEAD"; fi
 fi
 clean=0
 if [ "$outcome" = clean ]; then clean=1; fi
-# A transfer that stayed incomplete keeps what it verified under LAKE_CACHE_INCOMPLETE=prune:
-# dropping the mappings whose artifacts are missing leaves no unresolvable entry for `--iofail`,
-# so Lake rebuilds only those modules instead of the whole package.
-if [ "$outcome" = failed ] && [ "$INCOMPLETE" = prune ]; then
-  if python3 "$(dirname -- "${BASH_SOURCE[0]}")/lake_cache_prune.py" "$PROJECT_DIR/.lake/cache"; then
-    clean=1
-  else
-    echo "::warning::pruning the incomplete cache failed; discarding it instead"
-  fi
-fi
 
 if [ "$clean" = 1 ]; then
   echo 'Lake cache: verified artifacts available; incremental build enabled'

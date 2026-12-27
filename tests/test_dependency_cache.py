@@ -4,7 +4,7 @@ The properties that matter:
 
 * each `[[upstreams]]` entry with cache endpoints is asked, through lake-cache-get.sh, for exactly
   the revision lake-manifest.json pins, as that package and repository;
-* a hit enables the artifact cache for the offline build; a miss leaves it disabled;
+* the offline build needs a nonempty dependency cache with at most 100 missing mappings;
 * entries without endpoints, or whose manifest source or revision does not match, are not fetched;
 * pr-build runs the step before the offline build, outside the root package's own cache gate.
 """
@@ -36,7 +36,12 @@ cat "$LAKE_CONFIG" >> "$FAKE_LAKE_CONFIG"
 case "${*: -1}" in
   --rev=*)
     rev="${*: -1}"; rev="${rev#--rev=}"
-    [ "$rev" = "${FAKE_PUBLISHED:-}" ] && exit 0
+    if [ "$rev" = "${FAKE_PUBLISHED:-}" ]; then
+      mkdir -p .lake/cache/outputs/Upstream .lake/cache/artifacts
+      echo '{"data":"aaaaaaaaaaaaaaaa.ltar"}' > .lake/cache/outputs/Upstream/aaaaaaaaaaaaaaaa.json
+      : > .lake/cache/artifacts/aaaaaaaaaaaaaaaa.ltar
+      exit 0
+    fi
     echo "error: outputs not found for revision $rev"; exit 1 ;;
   --max-revs=*)
     echo "error: no outputs found in 1 revisions from HEAD"; exit 1 ;;
@@ -86,13 +91,13 @@ class DependencyCache(unittest.TestCase):
     def manifest(self, *packages):
         (self.root / "pr/lake-manifest.json").write_text(json.dumps({"packages": list(packages)}))
 
-    def run_get(self, upstreams, **env):
+    def run_get(self, upstreams, *, success=True, **env):
         result = subprocess.run(["python3", str(self.root / "scripts/dependency-cache-get.py"), "pr"],
                                 cwd=self.root, env=dict(self.env, TAUCETI_UPSTREAMS=json.dumps(upstreams), **env),
                                 capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         read = lambda name: (self.root / name).read_text() if (self.root / name).exists() else ""
-        return result.stdout, read("argv").splitlines(), read("env"), read("config")
+        return result.stdout + result.stderr, read("argv").splitlines(), read("env"), read("config")
 
     def test_hit_fetches_the_pinned_revision_and_enables_the_cache(self):
         out, argv, github_env, config = self.run_get([UPSTREAM], FAKE_PUBLISHED=REV)
@@ -103,11 +108,65 @@ class DependencyCache(unittest.TestCase):
         self.assertEqual(github_env.splitlines(),
                          [f"LAKE_CACHE_DIR={cache}", "LAKE_ARTIFACT_CACHE=true", "LAKE_RESTORE_ARTIFACTS=true"])
 
-    def test_miss_leaves_the_cache_disabled(self):
-        out, argv, github_env, _ = self.run_get([UPSTREAM])
-        self.assertTrue(argv)
-        self.assertIn("LAKE_ARTIFACT_CACHE=false", github_env)
-        self.assertNotIn("LAKE_ARTIFACT_CACHE=true", github_env)
+    def test_miss_stops_before_build_without_walking_to_a_different_revision(self):
+        out, argv, github_env, _ = self.run_get([UPSTREAM], success=False)
+        self.assertEqual(len(argv), 1)
+        self.assertIn("no cache for pinned revision", out)
+        self.assertEqual(github_env, "")
+
+    def test_missing_mapping_limit_after_retries(self):
+        (self.root / "bin/lake").write_text(PARTIAL_LAKE)
+        outputs = self.root / "pr/.lake/cache/outputs/Upstream"
+        outputs.mkdir(parents=True)
+        for missing in (100, 101):
+            with self.subTest(missing=missing):
+                (self.root / "env").unlink(missing_ok=True)
+                # The fake Lake writes one more missing mapping on every attempt.
+                for i in range(missing - 1):
+                    (outputs / f"{i:016x}.json").write_text('{"data":"cccccccccccccccc.ltar"}')
+                out, _, github_env, _ = self.run_get([UPSTREAM], success=missing <= 100)
+                if missing == 100:
+                    self.assertIn("dropped 100", out)
+                    self.assertIn("LAKE_ARTIFACT_CACHE=true", github_env)
+                else:
+                    self.assertIn("missing 101 (limit 100)", out)
+                    self.assertEqual(github_env, "")
+                self.assertTrue((outputs / f"{KEPT}.json").is_file())
+
+    def test_challenge_exhaustion_above_limit_stops_before_build(self):
+        challenge = "error: status code: 403 <title>Just a moment...</title>"
+        (self.root / "bin/lake").write_text(PARTIAL_LAKE.replace("error: failed to download some artifacts", challenge))
+        outputs = self.root / "pr/.lake/cache/outputs/Upstream"
+        outputs.mkdir(parents=True)
+        for i in range(100):
+            (outputs / f"{i:016x}.json").write_text('{"data":"cccccccccccccccc.ltar"}')
+        out, argv, github_env, _ = self.run_get([UPSTREAM], success=False)
+        self.assertEqual(len(argv), 4, out)
+        self.assertEqual((self.root / "sleeps").read_text().split(), ["60", "120", "240"])
+        self.assertIn("missing 101 (limit 100)", out)
+        self.assertNotIn("incremental build enabled", out)
+        self.assertEqual(github_env, "")
+        self.assertTrue((outputs / f"{DROPPED}.json").exists())
+
+    def test_empty_dependency_cache_fails_even_with_a_warm_root_cache(self):
+        cache = self.root / "pr/.lake/cache"
+        other = cache / "outputs/Project"
+        other.mkdir(parents=True)
+        (cache / "artifacts").mkdir()
+        (other / "root.json").write_text('{"data":"aaaaaaaaaaaaaaaa.ltar"}')
+        (cache / "artifacts/aaaaaaaaaaaaaaaa.ltar").touch()
+        for code in (0, 1):
+            with self.subTest(code=code):
+                (self.root / "bin/lake").write_text(f"#!/bin/sh\nexit {code}\n")
+                out, _, github_env, _ = self.run_get([UPSTREAM], success=False)
+                self.assertIn("kept 0", out)
+                self.assertEqual(github_env, "")
+
+    def test_all_missing_fails_even_below_limit(self):
+        (self.root / "bin/lake").write_text(PARTIAL_LAKE.replace(": > .lake/cache/artifacts/", "# "))
+        out, _, github_env, _ = self.run_get([UPSTREAM], success=False)
+        self.assertIn("kept 0, missing 2", out)
+        self.assertEqual(github_env, "")
 
     def test_incomplete_transfer_keeps_verified_artifacts_and_drops_only_missing_mappings(self):
         # Every attempt installs one verified artifact but never the other, as when a CDN keeps
@@ -150,9 +209,9 @@ class DependencyCache(unittest.TestCase):
         ):
             with self.subTest(upstream=upstream, package=package):
                 self.manifest(package)
-                out, argv, github_env, _ = self.run_get([upstream], FAKE_PUBLISHED=REV)
+                out, argv, github_env, _ = self.run_get([upstream], FAKE_PUBLISHED=REV, success=False)
                 self.assertEqual((argv, github_env), ([], ""))
-                self.assertIn("not fetching its cache", out)
+                self.assertIn("::error::", out)
 
     def test_pr_build_fetches_dependencies_before_the_offline_build(self):
         steps = yaml.safe_load((ROOT / ".github/workflows/pr-build.yml").read_text())["jobs"]["sandboxed-build"]["steps"]

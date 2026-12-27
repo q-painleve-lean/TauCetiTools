@@ -1761,8 +1761,9 @@ jobs:
       # `[[upstreams]]` entry in the trusted tauceti.toml that names one (see
       # dependency-cache-get.py). Without it a project that requires such a package compiles all
       # of it from source on every build. Independent of the root package's own cache above; a
-      # miss or an incomplete fetch falls back to building from source.
+      # missing cache or more than 100 missing mappings stops the job before the offline build.
       - name: Fetch pinned upstream packages' oleans from their Lake caches (network, no token; no PR code)
+        id: dependency_cache
         if: ${{ env.INFRA != '1' }}
         run: python3 gate/scripts/dependency-cache-get.py pr
 
@@ -1866,6 +1867,7 @@ jobs:
             || steps.mathlib_ltars.outcome == 'failure' && 'Mathlib cache restore'
             || steps.mathlib_fetch.outcome == 'failure' && 'Mathlib fetch'
             || steps.root_cache.outcome == 'failure' && 'Lake cache fetch'
+            || steps.dependency_cache.outcome == 'failure' && 'dependency cache fetch'
             || '' }}
         run: |
           if [ -n "$FAILED_SETUP" ]; then
