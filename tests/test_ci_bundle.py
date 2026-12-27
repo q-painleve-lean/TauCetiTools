@@ -223,7 +223,8 @@ class Workflows(unittest.TestCase):
         self.assertIn('lake-cache-bundle.sh restore reference "$RUNNER_TEMP/lake-bundle"', steps[restore]["run"])
         self.assertIn("lake-cache-get.sh reference", steps[restore]["run"])
         self.assertEqual(steps[restore]["id"], "restore")
-        self.assertIn("steps.restore.outcome", steps[confirm]["run"])
+        self.assertEqual(steps[confirm]["env"]["RESTORE_OUTCOME"], "${{ steps.restore.outcome }}")
+        self.assertIn('if [ "$RESTORE_OUTCOME" != "success" ]', steps[confirm]["run"])
 
     def test_every_workflow_names_a_bundle_the_same_way(self):
         expressions, paths = [], set()

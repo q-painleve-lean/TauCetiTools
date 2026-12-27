@@ -1763,7 +1763,7 @@ jobs:
       # of it from source on every build. Independent of the root package's own cache above; a
       # miss or an incomplete fetch falls back to building from source.
       - name: Fetch pinned upstream packages' oleans from their Lake caches (network, no token; no PR code)
-        if: ${{ env.INFRA != '1' && env.WARM_TREE != '1' }}
+        if: ${{ env.INFRA != '1' }}
         run: python3 gate/scripts/dependency-cache-get.py pr
 
       # Restore the root package's own outputs from the newest bundle main CI saved for this
@@ -1773,7 +1773,7 @@ jobs:
       # hash, so a PR rebuilds only what it changed and what depends on it. A miss builds as before.
       - name: Restore the project's own oleans from main's CI bundle (GitHub cache; no PR code)
         id: lake_bundle
-        if: ${{ env.INFRA != '1' && env.WARM_TREE != '1' && env.TAUCETI_CACHE_CI_BUNDLE == '1' }}
+        if: ${{ env.INFRA != '1' && env.TAUCETI_CACHE_CI_BUNDLE == '1' }}
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ${{ runner.temp }}/lake-bundle
