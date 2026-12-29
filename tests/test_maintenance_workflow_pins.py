@@ -27,6 +27,12 @@ class MaintenanceWorkflowPinsTests(unittest.TestCase):
                     + '[tools.review]\nrepo="TauCetiProject/TauCetiReview"\nref="' + "b" * 40 + '"\n'
                 )
                 write_project(load(str(configuration)), root)
+                sweep = yaml.safe_load((root / ".github/workflows/deprecated-prs.yml").read_text())
+                setup = next(step for step in sweep["jobs"]["reconcile"]["steps"]
+                             if step.get("name") == "Prepare pinned shared tools")
+                self.assertEqual(setup["uses"], f"{tools_repository}/.github/actions/setup@{ref}")
+                self.assertEqual(setup["with"]["tools-repository"], tools_repository)
+                self.assertEqual(setup["with"]["tools-ref"], ref)
                 text = (root / ".github/workflows/update.yml").read_text()
                 self.assertNotIn("__TOOLS_", text)
                 jobs = yaml.safe_load(text)["jobs"]
