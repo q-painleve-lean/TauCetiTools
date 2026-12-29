@@ -43,6 +43,23 @@ if [ ! -x "$lean_command" ]; then
   exit 127
 fi
 
+# Only defer project module builds. Dependencies, Lake probes, scripts and
+# auxiliary invocations retain Lean's normal checks. Record before opting out.
+if [ -n "${TAUCETI_REPLAY_LIST:-}" ] && [[ " $* " == *" -o "* ]]; then
+  root="${TAUCETI_PROJECT_ROOT:?}"
+  for arg in "$@"; do
+    case "$arg" in
+      "$root"/TauCeti.lean|"$root"/TauCeti/*.lean)
+        relative=${arg#"$root"/}
+        module=${relative%.lean}
+        printf '%s\n' "${module//\//.}" >> "$TAUCETI_REPLAY_LIST" || exit 1
+        set -- -Ddebug.skipKernelTC=true "$@"
+        break
+        ;;
+    esac
+  done
+fi
+
 started=$(date +%s.%N)
 timeout --signal=TERM --kill-after="$grace" "$deadline" "$lean_command" "$@"
 status=$?

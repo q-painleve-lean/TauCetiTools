@@ -127,14 +127,27 @@ build_phase() {
   # here only means no record.
   phase build
   bash "$TRUSTED_SCRIPTS/declaration-names.sh" save || true
+  # The compiler wrapper records only actual project compilations. Keep one list
+  # across cache repairs, even when the first build fails part way through.
+  local replay_list=
+  if [ "${MERGE_GROUP_CON_RON:-}" = 1 ] && [ "${IS_BATCH:-}" = true ] && \
+     [ "${STAGE_LAKE_CACHE:-}" != 1 ] && [ "$ATTESTED_BUILD" != 1 ]; then
+    test -x "$WATCHDOG_TOOLCHAIN/bin/con-ron"
+    # Preserve pending targets if the build is retried in this job's private tree.
+    replay_list="$PWD/.lake/con-ron.pending"
+    touch "$replay_list"
+  elif [ -e .lake/con-ron.pending ]; then
+    echo '::error::this workspace contains a pending kernel check; use a fresh build tree'
+    exit 1
+  fi
   run_lake_build
-  # A staging build's outputs are published. Lake trusts any output whose trace matches its inputs
+  # Publication and kernel replay both require intact inputs. Lake trusts any output whose trace matches its inputs
   # without reading it, so an interrupted write or a corrupt cached archive (a truncated
   # .olean.private, an empty .ir.sig) would otherwise crash the audits and reach the public cache.
   # Check every output against the content hash its trace names; compile the damaged modules from
   # source instead of trusting them. This also runs after a failed build, which such a module can
   # cause.
-  if [ "${STAGE_LAKE_CACHE:-}" = "1" ]; then
+  if [ "${STAGE_LAKE_CACHE:-}" = "1" ] || [ -n "$replay_list" ]; then
     # A failed build can hide further damaged modules it never reached, so recheck after each
     # rebuild, up to two rebuilds.
     for check_round in 1 2 3; do
@@ -154,7 +167,7 @@ build_phase() {
           ;;
         *)
           if [ "$build_status" = 0 ]; then
-            echo '::error::the built outputs could not be checked against their traces, so they cannot be published'
+            echo '::error::the built outputs could not be checked against their traces, so they cannot be used'
             exit 1
           fi
           break
@@ -163,6 +176,11 @@ build_phase() {
     done
   fi
   if [ "$build_status" != 0 ]; then exit "$build_status"; fi
+  if [ -n "$replay_list" ]; then
+    phase con-ron
+    lake env python3 -I "$TRUSTED_SCRIPTS/con_ron.py" "$replay_list"
+    rm -f -- "$replay_list"
+  fi
 }
 
 run_lake_build() {
@@ -177,7 +195,7 @@ run_lake_build() {
   # and Lake gives it one, so the extra workers only sit idle: on a 96-CPU host a full stock
   # restore of TauCeti (39,164 modules) peaked at 695 tasks in 37s with 4, against 5,248 tasks
   # in 60s by default.
-  RAYON_NUM_THREADS=4 python3 "$TRUSTED_SCRIPTS/thread_exhaustion.py" lake build "${LAKE_BUILD_FLAGS[@]}" 2>&1 \
+  TAUCETI_REPLAY_LIST="$replay_list" RAYON_NUM_THREADS=4 python3 "$TRUSTED_SCRIPTS/thread_exhaustion.py" lake build "${LAKE_BUILD_FLAGS[@]}" 2>&1 \
     | { tee --output-error=warn "$TELEMETRY/lake-build.log" 2>/dev/null || true; } \
     | { python3 "$TRUSTED_SCRIPTS/ci_log_filter.py" build || { echo '::warning::build log summary failed; showing remaining output'; cat; }; }
   build_status=${PIPESTATUS[0]}

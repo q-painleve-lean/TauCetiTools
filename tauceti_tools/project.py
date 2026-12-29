@@ -240,6 +240,7 @@ class Project:
             # Nightly verification (nightly-verify.yml, `[features] security_audit`). Main CI restores
             # its own CI bundle only while it runs: the two are a pair, as for the published cache.
             "TAUCETI_NIGHTLY_VERIFY": "1" if self.feature("security_audit") else "",
+            "TAUCETI_MERGE_GROUP_CON_RON": "1" if self.feature("merge_group_con_ron") else "",
         }
 
     def environment(self) -> dict[str, str]:

@@ -35,6 +35,7 @@ import re
 import signal
 import subprocess
 import sys
+from pathlib import Path
 
 EXIT_THREADS = 75
 CHUNK = 65536
@@ -59,6 +60,7 @@ class Verdict:
     def __init__(self):
         self.signature = False
         self.other_failure = False
+        self.built = set()
 
     def read(self, line, *, start=True):
         """Classify one line, or (`start` False) a later piece of an over-long line."""
@@ -66,6 +68,12 @@ class Verdict:
         if not self.signature and any(pattern.search(line) for pattern in SIGNATURES):
             self.signature = True
         job = JOB.match(line) if start else None
+        # Independently cross-check the watchdog's list against Lake's live stream.
+        # Only root Lean module builds count, never unpacking jobs or dependency builds.
+        if job and job[1] == PASSED and job[2] == b"Built":
+            target = line[job.end():].split(maxsplit=1)
+            if target and (target[0] == b"TauCeti" or target[0].startswith(b"TauCeti.")) and b":" not in target[0]:
+                self.built.add(target[0])
         if job and job[1] != PASSED and job[2] != b"Unpacking":
             self.other_failure = True
 
@@ -103,6 +111,8 @@ def main(argv=None):
     if not command:
         print("usage: thread_exhaustion.py COMMAND [ARGS...]", file=sys.stderr)
         return 2
+    manifest = os.environ.get("TAUCETI_REPLAY_LIST")
+    previous = set(Path(manifest).read_bytes().splitlines()) if manifest else set()
     child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     cancelled = []
 
@@ -138,6 +148,11 @@ def main(argv=None):
     if pending:
         verdict.read(pending, start=start)
     status = verdict.status(exit_status(child.wait()), cancelled=bool(cancelled))
+    if status == 0 and manifest:
+        missing = (previous | verdict.built) - set(Path(manifest).read_bytes().splitlines())
+        if missing:
+            out.write(b"kernel replay is missing compiled modules: " + b", ".join(sorted(missing)) + b"\n")
+            return 1
     if status == EXIT_THREADS:
         out.write(b"::error::the CI host ran out of threads during the build; this is an infrastructure failure\n")
     return status
