@@ -1920,13 +1920,6 @@ jobs:
           # workaround until the pinned toolchain includes leanprover/lean4#15868.
           # Keeping the bwrap bash payload a fixed, comment-free one-liner is deliberate: a comment's apostrophe once closed this single-quoted string
           # early and reddened every PR build (#694). All prose now lives in the script.
-          # Only non-publishing merge groups may defer checking. Main and nightly keep stock Lean.
-          replay=
-          if [ "$SANDBOX_PHASE" = build ] && [ "$GITHUB_EVENT_NAME" = merge_group ] && \
-             [ "${TAUCETI_MERGE_GROUP_CON_RON:-}" = 1 ] && [ "${TAUCETI_NIGHTLY_VERIFY:-}" = 1 ] && \
-             [ "${STAGE_LAKE_CACHE:-}" != 1 ] && [ "${CI_STANDARD_KERNEL:-}" != true ]; then
-            replay=1
-          fi
           export TAUCETI_PROJECT_ROOT="$PWD/pr"
           export TAUCETI_TRUSTED_SCRIPTS="$PWD/gate/scripts"
           # T borrows immutable Git objects from H and B. Expose only their object
@@ -2017,7 +2010,9 @@ jobs:
             --setenv LINT_ENV_INPUTS "$LINT_ENV_INPUTS" \
             --setenv AXIOMS_ONLY_MODULES "${AXIOMS_ONLY_MODULES:-}" \
             --setenv STAGE_LAKE_CACHE "${STAGE_LAKE_CACHE:-}" \
-            --setenv MERGE_GROUP_CON_RON "$replay" \
+            --setenv TAUCETI_CI_CON_RON "${TAUCETI_CI_CON_RON:-}" \
+            --setenv CI_STANDARD_KERNEL "${CI_STANDARD_KERNEL:-}" \
+            --setenv TAUCETI_CACHE_ENABLED "${TAUCETI_CACHE_ENABLED:-}" \
             --setenv IS_BATCH "${IS_BATCH:-}" \
             --setenv SHARED_TREE_HIT "${SHARED_TREE_HIT:-}" \
             --setenv ATTESTED_BUILD "$attested_build" \

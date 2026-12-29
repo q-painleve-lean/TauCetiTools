@@ -110,7 +110,7 @@ class Script(unittest.TestCase):
 
     def test_save_stages_the_root_map(self):
         out, argv, _, output = self.run_bundle("save", "project", str(self.root / "bundle"))
-        self.assertEqual(argv, ["build --rehash -o .lake/outputs.jsonl",
+        self.assertEqual(argv, ["build --rehash --no-build -o .lake/outputs.jsonl",
                                 f"cache stage .lake/outputs.jsonl {self.root / 'bundle'}"])
         self.assertTrue((self.root / "bundle/outputs.jsonl").exists())
         self.assertIn("2 root-package records", out)

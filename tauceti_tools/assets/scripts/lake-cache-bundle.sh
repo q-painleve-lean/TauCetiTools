@@ -37,12 +37,17 @@ output() { echo "$1" >> "${GITHUB_OUTPUT:-/dev/null}"; }
 case "$ACTION" in
   save)
     output saved=false
+    if [ -e "$PROJECT_DIR/.lake/con-ron.pending" ]; then
+      echo "::error::cannot save a bundle with pending kernel checks"
+      exit 1
+    fi
     rm -rf "$BUNDLE_DIR"
     (
       cd "$PROJECT_DIR"
       # Never download here: only the outputs this build produced belong in the bundle.
       export LAKE_ARTIFACT_CACHE=true LAKE_RESTORE_ARTIFACTS=true LAKE_NO_CACHE=true LAKE_CACHE_DIR="$CACHE"
-      lake build --rehash -o .lake/outputs.jsonl >/dev/null
+      # Packing must never compile another module after kernel verification.
+      lake build --rehash --no-build -o .lake/outputs.jsonl >/dev/null
       lake cache stage .lake/outputs.jsonl "$BUNDLE_DIR"
     )
     entries=$(($(wc -l < "$BUNDLE_DIR/outputs.jsonl") - 1))

@@ -1,4 +1,4 @@
-"""Replay a merge group's freshly compiled modules and their imports in one kernel process."""
+"""Replay freshly compiled project modules and their imports in one kernel process."""
 import os
 import subprocess
 import sys

@@ -23,8 +23,21 @@ Each change is one commit with a test. Remove a change once upstream carries the
 | Raise the removed-line review cap to 4000 | QPainleve's refactors delete more than they add: #949 sat at the 2000-removed-line cap while review kept asking for duplicated code to be removed, and fix agents kept duplicates or restored line wrapping to stay under it. The added-line (3000) and file (2000) caps are unchanged | `tauceti_tools/assets/scripts/ci_git.py`, `tauceti_tools/assets/project/scripts/ci_git.py` (`REVIEW_REMOVED_LINE_CAP`), `.github/workflows/pr-build.yml` and `pr_status/readiness.py` (the matching `scope` text), `tests/test_ci_git.py`, `pr_status/test_pr_labels.py` | upstream raises the removed-line cap to at least 4000 or makes it a project setting |
 | Treat a 40-character base branch ref as a branch | `ci_git.resolve` checked `len(base_source) == 40` and so took the resolved ref `refs/heads/codex/toric-character-rulings` (exactly 40 characters) for a SHA. pr-build then failed every run of QPainleve#957 with "Git identity unavailable" and posted scope=failure, which also blocked its self-tested review. Only a caller-supplied base is now checked as a SHA | `tauceti_tools/assets/scripts/ci_git.py`, `tauceti_tools/assets/project/scripts/ci_git.py` (`resolve`), `tests/test_ci_git.py` | upstream stops length-checking the resolved base ref |
 | Provide disk headroom for opted-in hosted builds | QPainleve #937 repeatedly lost the GitHub runner during compilation. Mei encountered similar runner loss with confirmed disk exhaustion. Set the project Actions variable `CI_RECLAIM_HOSTED_RUNNER_STORAGE=true` to reuse its hosted Linux SDK cleanup and log workspace disk and host memory during the build | `.github/workflows/pr-build.yml`, `tauceti_tools/ci_runner_storage.py`, `tauceti_tools/assets/scripts/ci_host_resources.py`, `tests/test_ci_runner_storage.py`, `tauceti_tools/assets/scripts/test_ci_host_resources.py` | upstream provides equivalent disk headroom and live resource logs |
-| Check merge groups with con-ron | With both `[features] merge_group_con_ron = true` and `security_audit = true`, the watchdog defers kernel checks for newly compiled root modules in non-publishing GitHub merge groups. Verify the repaired outputs and their imports together before audits. Set the Actions variable `CI_STANDARD_KERNEL=true` to restore standard Lean for new jobs. | `.github/workflows/pr-build.yml`, `tauceti_tools/project.py`, `tauceti_tools/assets/scripts/{sandbox-build.sh,perf/lean-watchdog.sh,thread_exhaustion.py,con_ron.py}`, tests | upstream provides equivalent merge-group kernel verification |
+| Share bulk kernel verification across CI | With `[features] ci_con_ron = true`, `security_audit = true`, `[services.cache] ci_bundle = true` and `mode = "off"`, verify freshly compiled project modules and their imports together before audits. | `tauceti_tools/project.py`, `.github/workflows/pr-build.yml`, the `ci.yml` project template, scripts `ci-build.sh`, `sandbox-build.sh`, `perf/lean-watchdog.sh`, `thread_exhaustion.py`, `con_ron.py`, `lake-cache-bundle.sh`, tests | upstream provides equivalent bulk verification |
 | Resolve the setup action and the tools pin in the same repository | A downstream tools SHA in the deprecated-PR sweep must refer to the configured fork. | `tauceti_tools/assets/project/.github/workflows/deprecated-prs.yml`, `tests/test_maintenance_workflow_pins.py` | upstream uses the configured tools repository for the sweep |
+
+## Bulk kernel verification
+
+Keep the choice in the project configuration. The PR workflow passes the trusted setting
+into the sandbox. Ordinary PRs and merge groups source `ci-build.sh` from the pinned tools,
+retaining the upstream sandbox's flags, log handling and telemetry. Main runs the same script
+directly. The script owns the build, output repair and single verification pass. Keep these
+together when bringing in upstream changes to the sandbox build loop.
+
+Only main saves a CI bundle, after verification and audits. Nightly independently builds
+from source with standard Lean and compares the selected commit with its own bundle. It
+can miss intermediate commits. Set the Actions variable `CI_STANDARD_KERNEL=true` to use
+standard Lean for new compilations across all three jobs. This leaves existing caches intact.
 
 ## Taking a new upstream
 
@@ -34,7 +47,7 @@ Merge often; each change above is small so that merges stay clean.
 git fetch upstream main
 git switch downstream
 git merge upstream/main          # never rebase or force-push downstream
-uv run --python 3.12 --extra test python -m unittest tests.test_upstreams tests.test_live_progress tests.test_dependency_cache tests.test_ci_bundle tests.test_project_workflow_scripts tests.test_nightly_verify_downstream tests.test_toolchain_tags_zulip tests.test_render_backtick_repositories tests.test_lint_driver_linter_namespace
+uv run --python 3.12 --extra test python -m unittest tests.test_upstreams tests.test_live_progress tests.test_dependency_cache tests.test_ci_kernel tests.test_sandbox_phases tests.test_ci_bundle tests.test_project_workflow_scripts tests.test_nightly_verify_downstream tests.test_toolchain_tags_zulip tests.test_render_backtick_repositories tests.test_lint_driver_linter_namespace
 git push origin downstream
 ```
 

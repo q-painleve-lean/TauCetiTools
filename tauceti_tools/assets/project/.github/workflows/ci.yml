@@ -259,7 +259,8 @@ jobs:
           # never let the build itself reach a remote cache service. Same rule as the
           # sandboxed build in pr-build.yml and as the publish step below.
           LAKE_NO_CACHE: "true"
-        run: lake build
+          CI_STANDARD_KERNEL: ${{ vars.CI_STANDARD_KERNEL }}
+        run: bash scripts/ci-build.sh
 
       # The same shared checks as trusted PR builds, compiled from merged main's sources.
       - name: Shared ownership and axiom audits
